@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import secrets
+import threading
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -54,6 +55,10 @@ TOP_DISHES_PER_RESTAURANT = 5
 
 ACTIVE_CANCELABLE_STATUSES = {"PLACED", "ACCEPTED"}
 STATUS_ORDER = ("PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED")
+
+# SQLite lacks row-level SELECT ... FOR UPDATE, so serialize concurrent place_order
+# attempts on SQLite to avoid SHARED->RESERVED upgrade deadlocks. Postgres uses FOR UPDATE.
+_SQLITE_PLACE_LOCK = threading.Lock()
 
 
 class CommerceError(Exception):
@@ -1039,6 +1044,25 @@ def _to_order_out(db: Session, order: Order, now: datetime | None = None) -> Ord
 
 
 def place_order(
+    db: Session,
+    user: User,
+    *,
+    confirmation_id: str,
+    confirmed_total: int | None = None,
+    now: datetime | None = None,
+) -> OrderOut:
+    is_sqlite = db.bind is not None and db.bind.dialect.name == "sqlite"
+    if is_sqlite:
+        with _SQLITE_PLACE_LOCK:
+            return _place_order_impl(
+                db, user, confirmation_id=confirmation_id, confirmed_total=confirmed_total, now=now
+            )
+    return _place_order_impl(
+        db, user, confirmation_id=confirmation_id, confirmed_total=confirmed_total, now=now
+    )
+
+
+def _place_order_impl(
     db: Session,
     user: User,
     *,

@@ -31,10 +31,11 @@ def test_db_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(scope="session")
-def live_server(test_db_path: Path) -> Generator[str, None, None]:
+def live_server(test_db_path: Path, tmp_path_factory: pytest.TempPathFactory) -> Generator[str, None, None]:
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     db_url = f"sqlite:///{test_db_path.as_posix()}"
+    log_path = tmp_path_factory.mktemp("twiggy_logs") / "uvicorn.log"
 
     env = os.environ.copy()
     env.update(
@@ -51,6 +52,7 @@ def live_server(test_db_path: Path) -> Generator[str, None, None]:
         }
     )
 
+    log_file = log_path.open("w+", encoding="utf-8")
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -66,18 +68,20 @@ def live_server(test_db_path: Path) -> Generator[str, None, None]:
         ],
         cwd=str(REPO_ROOT),
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
     )
 
     deadline = time.time() + 20.0
     ready = False
     while time.time() < deadline:
         if proc.poll() is not None:
-            out, err = proc.communicate()
+            log_file.flush()
+            log_file.seek(0)
+            output = log_file.read()
+            log_file.close()
             raise RuntimeError(
-                f"uvicorn exited early with code {proc.returncode}\n"
-                f"stdout: {out.decode(errors='replace')}\nstderr: {err.decode(errors='replace')}"
+                f"uvicorn exited early with code {proc.returncode}\noutput: {output}"
             )
         try:
             resp = httpx2.get(f"{base_url}/api/health", timeout=1.0)
@@ -89,7 +93,11 @@ def live_server(test_db_path: Path) -> Generator[str, None, None]:
 
     if not ready:
         proc.terminate()
-        raise RuntimeError("uvicorn did not become ready within 20 seconds")
+        log_file.flush()
+        log_file.seek(0)
+        output = log_file.read()
+        log_file.close()
+        raise RuntimeError(f"uvicorn did not become ready within 20 seconds\noutput: {output}")
 
     try:
         yield base_url
@@ -99,6 +107,7 @@ def live_server(test_db_path: Path) -> Generator[str, None, None]:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+        log_file.close()
 
 
 @pytest.fixture(scope="session")

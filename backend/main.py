@@ -24,6 +24,7 @@ from backend import commerce
 from backend.commerce import CommerceError
 from backend.database import SessionLocal, as_utc, engine, get_db, init_db, utcnow
 from backend.guardrails import normalize_allergens
+from backend.mcp_server import mcp, mcp_app
 from backend.models import ApiToken, User
 from backend.schemas import (
     AddCartItemRequest,
@@ -103,8 +104,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
     with SessionLocal() as db:
         seed_database(db, only_if_empty=True)
-    logger.info("Twiggy Genie backend started")
-    yield
+    async with mcp.session_manager.run():
+        logger.info("Twiggy Genie backend + MCP server started")
+        yield
     logger.info("Twiggy Genie backend shutting down")
 
 
@@ -591,3 +593,8 @@ async def order_events(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+# Mount MCP server AFTER all /api routes so endpoint is exactly /mcp
+# and /.well-known/oauth-protected-resource/mcp is served cleanly.
+app.mount("/", mcp_app)

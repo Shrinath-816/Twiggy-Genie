@@ -12,11 +12,14 @@ from datetime import timedelta
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
 from fastapi import Depends, Header, HTTPException, Request, status
+from mcp.server.auth.provider import AccessToken, TokenVerifier
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.database import as_utc, get_db, utcnow
+from backend.database import SessionLocal, as_utc, get_db, utcnow
 from backend.models import ApiToken, User
+
+MCP_REQUIRED_SCOPE = "twiggy"
 
 SESSION_TTL = timedelta(days=14)
 MCP_TOKEN_TTL = timedelta(days=90)
@@ -174,3 +177,29 @@ def client_ip(request: Request) -> str:
     if request.client:
         return request.client.host
     return "unknown"
+
+
+class TwiggyTokenVerifier(TokenVerifier):
+    """MCP TokenVerifier validating per-user opaque SHA-256 bearer tokens against api_tokens."""
+
+    def __init__(self, resource_url: str | None = None) -> None:
+        self.resource_url = resource_url
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        if not token or not token.strip():
+            return None
+        with SessionLocal() as db:
+            resolved = resolve_user_from_token(db, token.strip())
+            if resolved is None:
+                return None
+            user, token_row = resolved
+            exp = as_utc(token_row.expires_at)
+            expires_epoch = int(exp.timestamp()) if exp is not None else None
+            return AccessToken(
+                token=token.strip(),
+                client_id=f"twiggy-{token_row.kind}-{token_row.id[:8]}",
+                scopes=[MCP_REQUIRED_SCOPE],
+                expires_at=expires_epoch,
+                resource=self.resource_url,
+                subject=user.id,
+            )

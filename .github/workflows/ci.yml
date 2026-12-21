@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Keep-warm ping every 10 minutes during judging window ONLY.
+    # Controlled by repo variable KEEP_WARM=true (disabled by default).
+    - cron: "*/10 * * * *"
+
+jobs:
+  test:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Run pytest suite
+        env:
+          APP_ENV: test
+          DATASET_DIR: twiggy_genie_dataset
+        run: python -m pytest -v
+
+  keep-warm:
+    if: github.event_name == 'schedule' && vars.KEEP_WARM == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping /api/health (no DB query, preserves Neon CU-hours)
+        env:
+          HEALTH_URL: ${{ vars.BACKEND_HEALTH_URL }}
+        run: |
+          if [ -z "$HEALTH_URL" ]; then
+            echo "BACKEND_HEALTH_URL repo variable not set; skipping."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 70 "$HEALTH_URL"
