@@ -147,6 +147,7 @@ class UsualDishOut(BaseModel):
     jain_friendly: bool
     spice_level: int = Field(ge=0, le=5)
     allergens: list[str]
+    is_open: bool = True
 
 
 class UsualsOut(BaseModel):
@@ -187,6 +188,8 @@ class TokenInfo(BaseModel):
     kind: TokenKind
     expires_at: datetime
     created_at: datetime
+    revoked_at: datetime | None = None
+    status: Literal["active", "expired", "revoked"] = "active"
 
 
 class CreateTokenResponse(TokenInfo):
@@ -327,14 +330,23 @@ class ShareCartResponse(BaseModel):
     restaurant_name: str | None = None
 
 
+class GroupParticipantSubtotal(BaseModel):
+    user_id: str
+    user_name: str
+    item_count: int
+    subtotal: int
+
+
 class GroupCartOut(BaseModel):
     share_code: str
     owner_name: str
+    is_owner: bool = False
     restaurant_id: str | None = None
     restaurant_name: str | None = None
     restaurant_is_open: bool | None = None
     version: int
     items: list[CartItemOut]
+    subtotals_by_user: list[GroupParticipantSubtotal] = Field(default_factory=list)
     total: int
     item_count: int
 
@@ -402,3 +414,18 @@ class OrderOut(BaseModel):
     placed_at: datetime
     cancelled_at: datetime | None = None
     can_cancel: bool
+
+
+# ---------- Chat / Genie Agent ----------
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+    session_id: str | None = Field(default=None, max_length=64)
+
+
+class ChatSessionOut(BaseModel):
+    id: str
+    messages: list[dict]
+    state: dict
+    updated_at: datetime

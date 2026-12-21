@@ -35,6 +35,7 @@ from backend.schemas import (
     CityMeta,
     DishSummary,
     GroupCartOut,
+    GroupParticipantSubtotal,
     MenuOut,
     MetaResponse,
     OrderOut,
@@ -746,20 +747,42 @@ def _get_group_cart_and_owner(db: Session, share_code: str, *, lock: bool = Fals
     return cart, owner
 
 
-def get_group_cart(db: Session, share_code: str) -> GroupCartOut:
-    cart, owner = _get_group_cart_and_owner(db, share_code)
-    built = _build_cart_out(db, owner, cart)
+def _build_group_cart_out(
+    cart: Cart, owner: User, viewer: User, built: CartOut, share_code: str
+) -> GroupCartOut:
+    by_user: dict[str, GroupParticipantSubtotal] = {}
+    for item in built.items:
+        existing = by_user.get(item.added_by_user_id)
+        if existing is None:
+            by_user[item.added_by_user_id] = GroupParticipantSubtotal(
+                user_id=item.added_by_user_id,
+                user_name=item.added_by_name,
+                item_count=item.quantity,
+                subtotal=item.line_total,
+            )
+        else:
+            existing.item_count += item.quantity
+            existing.subtotal += item.line_total
+    subtotals = sorted(by_user.values(), key=lambda s: (s.user_id != owner.id, s.user_name.lower()))
     return GroupCartOut(
         share_code=cart.share_code or share_code.upper(),
         owner_name=owner.name,
+        is_owner=(viewer.id == owner.id),
         restaurant_id=built.restaurant_id,
         restaurant_name=built.restaurant_name,
         restaurant_is_open=built.restaurant_is_open,
         version=built.version,
         items=built.items,
+        subtotals_by_user=subtotals,
         total=built.total,
         item_count=built.item_count,
     )
+
+
+def get_group_cart(db: Session, viewer: User, share_code: str) -> GroupCartOut:
+    cart, owner = _get_group_cart_and_owner(db, share_code)
+    built = _build_cart_out(db, owner, cart)
+    return _build_group_cart_out(cart, owner, viewer, built, share_code)
 
 
 def add_group_cart_item(
@@ -786,17 +809,69 @@ def add_group_cart_item(
         diet=diet,
         now=now,
     )
-    return GroupCartOut(
-        share_code=cart.share_code or share_code.upper(),
-        owner_name=owner.name,
-        restaurant_id=built.restaurant_id,
-        restaurant_name=built.restaurant_name,
-        restaurant_is_open=built.restaurant_is_open,
-        version=built.version,
-        items=built.items,
-        total=built.total,
-        item_count=built.item_count,
+    return _build_group_cart_out(cart, owner, friend, built, share_code)
+
+
+def update_group_cart_item(
+    db: Session,
+    participant: User,
+    share_code: str,
+    *,
+    dish_id: str,
+    quantity: int,
+) -> GroupCartOut:
+    """Participants may only update or remove their own items in a group cart."""
+    if not (0 <= quantity <= MAX_ITEM_QTY):
+        raise CommerceError("INVALID_QUANTITY", f"Quantity must be between 0 and {MAX_ITEM_QTY}.")
+
+    cart, owner = _get_group_cart_and_owner(db, share_code, lock=True)
+    target_dish_id = dish_id.strip().upper()
+
+    line = db.scalar(
+        select(CartItem).where(
+            CartItem.cart_id == cart.id,
+            CartItem.dish_id == target_dish_id,
+            CartItem.added_by_user_id == participant.id,
+        )
     )
+    if line is None:
+        other_line = db.scalar(
+            select(CartItem).where(
+                CartItem.cart_id == cart.id,
+                CartItem.dish_id == target_dish_id,
+            )
+        )
+        if other_line is not None:
+            raise CommerceError(
+                "FORBIDDEN",
+                "You can only modify or remove your own items in a group cart.",
+                status_code=403,
+            )
+        raise CommerceError(
+            "CART_ITEM_NOT_FOUND",
+            f"Dish {target_dish_id} is not in your items for this group cart.",
+            status_code=404,
+        )
+
+    if quantity == 0:
+        db.delete(line)
+        db.flush()
+    else:
+        line.quantity = quantity
+        db.flush()
+
+    remaining = db.scalar(
+        select(func.count()).select_from(CartItem).where(CartItem.cart_id == cart.id)
+    ) or 0
+    if remaining == 0:
+        cart.restaurant_id = None
+
+    cart.version += 1
+    _supersede_active_previews(db, cart.id)
+    db.commit()
+    db.refresh(cart)
+    built = _build_cart_out(db, owner, cart)
+    return _build_group_cart_out(cart, owner, participant, built, share_code)
 
 
 # ---------- Preview & Place Order (PLAN.md §7) ----------
@@ -1343,12 +1418,14 @@ def compute_usuals(db: Session, user: User) -> UsualsOut:
             if not safe:
                 continue
             rest = rest_map.get(dish.restaurant_id)
+            if rest is None:
+                continue
             top_dishes.append(
                 UsualDishOut(
                     dish_id=dish.id,
                     name=dish.name,
                     restaurant_id=dish.restaurant_id,
-                    restaurant_name=rest.name if rest else dish.restaurant_id,
+                    restaurant_name=rest.name,
                     order_count=dish_orders[did],
                     total_quantity=dish_qty[did],
                     price=dish.price,
@@ -1356,6 +1433,7 @@ def compute_usuals(db: Session, user: User) -> UsualsOut:
                     jain_friendly=dish.jain_friendly,
                     spice_level=dish.spice_level,
                     allergens=list(dish.allergens or []),
+                    is_open=bool(rest.is_open),
                 )
             )
             if len(top_dishes) >= 3:

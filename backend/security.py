@@ -90,6 +90,8 @@ def resolve_user_from_token(db: Session, raw_token: str) -> tuple[User, ApiToken
     token_row = db.scalar(select(ApiToken).where(ApiToken.token_hash == digest))
     if token_row is None:
         return None
+    if token_row.revoked_at is not None:
+        return None
     exp = as_utc(token_row.expires_at)
     if exp is None or exp <= utcnow():
         return None

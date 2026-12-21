@@ -20,16 +20,18 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from backend import commerce
+from backend import agent, commerce
 from backend.commerce import CommerceError
 from backend.database import SessionLocal, as_utc, engine, get_db, init_db, utcnow
 from backend.guardrails import normalize_allergens
 from backend.mcp_server import mcp, mcp_app
-from backend.models import ApiToken, User
+from backend.models import ApiToken, ChatSession, User
 from backend.schemas import (
     AddCartItemRequest,
     AuthResponse,
     CartOut,
+    ChatRequest,
+    ChatSessionOut,
     CreateTokenRequest,
     CreateTokenResponse,
     EvalTokenRequest,
@@ -54,6 +56,7 @@ from backend.security import (
     auth_rate_limiter,
     client_ip,
     eval_token_rate_limiter,
+    extract_bearer,
     get_current_auth,
     get_current_user,
     hash_password,
@@ -250,6 +253,15 @@ def update_me(
     return _user_profile(db, user, include_usuals=True)
 
 
+def _token_status(token_row: ApiToken) -> str:
+    if token_row.revoked_at is not None:
+        return "revoked"
+    exp = as_utc(token_row.expires_at)
+    if exp is None or exp <= utcnow():
+        return "expired"
+    return "active"
+
+
 @app.post("/api/me/tokens", response_model=CreateTokenResponse, status_code=status.HTTP_201_CREATED)
 def create_mcp_token(
     body: CreateTokenRequest,
@@ -263,6 +275,8 @@ def create_mcp_token(
         kind=token_row.kind,  # type: ignore[arg-type]
         expires_at=as_utc(token_row.expires_at) or utcnow(),
         created_at=as_utc(token_row.created_at) or utcnow(),
+        revoked_at=as_utc(token_row.revoked_at),
+        status="active",
         token=raw,
     )
 
@@ -286,6 +300,8 @@ def list_mcp_tokens(
             kind=t.kind,  # type: ignore[arg-type]
             expires_at=as_utc(t.expires_at) or utcnow(),
             created_at=as_utc(t.created_at) or utcnow(),
+            revoked_at=as_utc(t.revoked_at),
+            status=_token_status(t),  # type: ignore[arg-type]
         )
         for t in rows
     ]
@@ -306,8 +322,9 @@ def delete_mcp_token(
     )
     if row is None:
         raise CommerceError("TOKEN_NOT_FOUND", "Token not found.", status_code=404)
-    db.delete(row)
-    db.commit()
+    if row.revoked_at is None:
+        row.revoked_at = utcnow()
+        db.commit()
     return {"ok": True}
 
 
@@ -474,8 +491,12 @@ def share_cart(
 
 
 @app.get("/api/group/{code}", response_model=GroupCartOut)
-def get_group_cart(code: str, db: Session = Depends(get_db)) -> GroupCartOut:
-    return commerce.get_group_cart(db, code)
+def get_group_cart(
+    code: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GroupCartOut:
+    return commerce.get_group_cart(db, user, code)
 
 
 @app.post("/api/group/{code}/items", response_model=GroupCartOut)
@@ -494,6 +515,29 @@ def add_group_item(
         avoid_allergens=body.avoid_allergens,
         diet=body.diet,
     )
+
+
+@app.patch("/api/group/{code}/items/{dish_id}", response_model=GroupCartOut)
+def patch_group_item(
+    code: str,
+    dish_id: str,
+    body: UpdateCartItemRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GroupCartOut:
+    return commerce.update_group_cart_item(
+        db, user, code, dish_id=dish_id, quantity=body.quantity
+    )
+
+
+@app.delete("/api/group/{code}/items/{dish_id}", response_model=GroupCartOut)
+def delete_group_item(
+    code: str,
+    dish_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GroupCartOut:
+    return commerce.update_group_cart_item(db, user, code, dish_id=dish_id, quantity=0)
 
 
 # ---------- Orders & Tracking ----------
@@ -592,6 +636,45 @@ async def order_events(
         event_stream(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ---------- Genie AI Chat (SSE) ----------
+
+
+@app.post("/api/chat")
+async def chat_turn(
+    body: ChatRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> StreamingResponse:
+    raw_token = extract_bearer(request.headers.get("authorization"))
+    return StreamingResponse(
+        agent.stream_agent_turn(
+            user_id=user.id,
+            user_token=raw_token,
+            message=body.message,
+            session_id=body.session_id,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/chat/{session_id}", response_model=ChatSessionOut)
+def get_chat_session(
+    session_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ChatSessionOut:
+    chat = db.get(ChatSession, session_id)
+    if chat is None or chat.user_id != user.id:
+        raise CommerceError("SESSION_NOT_FOUND", "Chat session not found.", status_code=404)
+    return ChatSessionOut(
+        id=chat.id,
+        messages=list(chat.messages or []),
+        state=dict(chat.state or {}),
+        updated_at=as_utc(chat.updated_at) or utcnow(),
     )
 
 

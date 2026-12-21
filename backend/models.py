@@ -58,6 +58,7 @@ class ApiToken(Base):
     kind: Mapped[str] = mapped_column(String(20), nullable=False)  # session | mcp | eval
     name: Mapped[str] = mapped_column(String(120), nullable=False, default="default")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
