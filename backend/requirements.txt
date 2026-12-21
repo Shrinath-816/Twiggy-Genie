@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+sqlalchemy
+psycopg[binary]
+mcp==2.4.0
+google-genai
+argon2-cffi
+pytest
