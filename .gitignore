@@ -24,3 +24,8 @@ frontend/dist/
 Thumbs.db
 .vscode/
 .idea/
+project_study.md
+*\project_study.md
+
+*.db-shm
+*.db-wal

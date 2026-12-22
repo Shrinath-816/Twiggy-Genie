@@ -1,3 +1,7 @@
+/**
+ * Primary 3-pane workspace uniting Genie SSE chat (with voice, usuals, and tracking updates),
+ * restaurant/menu browsing with guardrail states, and solo or group cart checkout with explicit confirmation.
+ */
 import React, { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import {

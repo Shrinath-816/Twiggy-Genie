@@ -1,4 +1,6 @@
-"""Security: Argon2 password hashing, opaque SHA-256 bearer tokens, auth deps, rate limiter."""
+"""Security utilities: Argon2 password hashing, SHA-256 opaque tokens, rate limiters, and MCP token verifier.
+Authenticates both FastAPI Bearer routes and remote /mcp requests against api_tokens with expiry and revocation checks.
+"""
 
 from __future__ import annotations
 

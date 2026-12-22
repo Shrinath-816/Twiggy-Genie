@@ -1,3 +1,6 @@
+/**
+ * Light/dark theme hook and toggle button synced with localStorage and OS color-scheme preference.
+ */
 import React, { useEffect, useState } from "react";
 import { Moon, Sun } from "lucide-react";
 

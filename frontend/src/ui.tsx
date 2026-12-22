@@ -1,3 +1,7 @@
+/**
+ * Shared UI primitives styled with Tailwind v4 saffron tokens and dark-mode variants
+ * (Button, Card, Badge, Input, VegMark, SpiceMeter 0-5, Stepper, Spinner, ConfirmDialog).
+ */
 import React from "react";
 import { Flame, Loader2, Minus, Plus } from "lucide-react";
 import type { VegType } from "./api";

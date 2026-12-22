@@ -1,3 +1,7 @@
+/**
+ * Typed REST and header-authenticated SSE client for the Twiggy Genie backend.
+ * Manages Bearer token storage in localStorage, request timeouts, transient retries, and cold-start health polling.
+ */
 export const API_URL = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/$/, "");
 
 const TOKEN_KEY = "twiggy_session_token";

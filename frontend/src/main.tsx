@@ -1,3 +1,7 @@
+/**
+ * Application entrypoint: polls backend health during cold starts, loads metadata and session state,
+ * preserves ?group=CODE across auth, and switches between Auth, Genie, and Account screens.
+ */
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Utensils } from "lucide-react";

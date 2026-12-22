@@ -1,3 +1,7 @@
+/**
+ * Account management screen for editing profile/diet guardrails, managing revocable MCP Bearer tokens,
+ * copying Inspector/Cursor/Claude Desktop client configs, and viewing/cancelling order history.
+ */
 import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,

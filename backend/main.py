@@ -1,6 +1,5 @@
-"""FastAPI entrypoint for Twiggy Genie (Day 1: REST API, auth, CORS, SSE order tracking).
-
-MCP server mount (/mcp) and Genie AI agent (/api/chat) are added on Days 2 and 3.
+"""FastAPI entrypoint serving REST APIs, SSE chat/order streams, CORS, and the mounted /mcp server.
+Handles startup database initialization, idempotent dataset seeding, and MCP session manager lifespan.
 """
 
 from __future__ import annotations

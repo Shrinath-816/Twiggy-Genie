@@ -1,3 +1,7 @@
+/**
+ * Login and signup screen fetching city and allergen options from /api/meta.
+ * Captures dietary preferences, allergens, and optional budget while preserving pending group invite codes.
+ */
 import React, { useState } from "react";
 import { Utensils } from "lucide-react";
 import { ApiError, api, setToken, type DietType, type MetaResponse, type UserProfile } from "./api";
