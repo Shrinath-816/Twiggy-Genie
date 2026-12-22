@@ -1,6 +1,6 @@
 # Twiggy Genie
 
-A safety-first, zero-cost AI food-ordering platform built for **India AI Open (Round 2)**.
+A safety-first, zero-cost AI food-ordering platform built for **India AI Open Hackathon**.
 
 Twiggy Genie combines three pieces inside a single FastAPI service:
 1. A **Commerce REST API** (`/api/*`) with server-enforced diet, allergen, budget, and confirmation guardrails.
