@@ -4,5 +4,6 @@ sqlalchemy
 psycopg[binary]
 mcp==2.4.0
 google-genai
+openai
 argon2-cffi
 pytest

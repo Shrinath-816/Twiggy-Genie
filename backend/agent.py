@@ -1,4 +1,4 @@
-"""Twiggy Genie AI Agent — hand-written tool loop over MCP using google-genai.
+"""Twiggy Genie AI Agent — hand-written tool loop over MCP using the centralized LLM fallback gateway.
 
 Design invariants (PLAN.md §6 & §7):
 - Connects to our own /mcp endpoint via Streamable HTTP using the user's Bearer token.
@@ -10,22 +10,18 @@ Design invariants (PLAN.md §6 & §7):
 - `cancel_order` is gated in code: allowed only if THIS user message mentions cancel.
 - `ask_clarifying_question` is capped at 1 call per turn.
 - MCP tool outputs are wrapped in <tool_data nonce="..."> delimiters as untrusted data.
-- `google-genai` is imported lazily to keep Render Free cold starts fast.
+- LLM calls route through backend.llm_gateway (Gemini -> OpenAI -> Grok) with lazy SDK imports.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
 import re
 import secrets
-import threading
 import time
 import uuid
-from collections import deque
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable
 
@@ -35,6 +31,16 @@ from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy.orm import Session
 
 from backend.database import SessionLocal, utcnow
+from backend.llm_gateway import (
+    AsyncRPMLimiter,
+    LLMClientError,
+    LLMQuotaError,
+    LLMResponse,
+    LLMUnavailableError,
+    ToolCallSpec,
+    call_llm,
+    llm_rpm_limiter,
+)
 from backend.guardrails import (
     DIET_RANK,
     extract_constraints,
@@ -112,211 +118,13 @@ Rules you MUST follow:
 """
 
 
-# ---------- Rate Limiter ----------
-
-
-class AsyncRPMLimiter:
-    """In-process sliding-window RPM limiter to stay inside Gemini free tier (default 15 RPM)."""
-
-    def __init__(self, rpm: int | None = None) -> None:
-        self._rpm = rpm
-        self._hits: deque[float] = deque()
-        self._lock = threading.Lock()
-
-    @property
-    def rpm(self) -> int:
-        if self._rpm is not None:
-            return self._rpm
-        try:
-            return max(1, int(os.environ.get("LLM_RPM", "15")))
-        except ValueError:
-            return 15
-
-    async def acquire(self) -> None:
-        limit = self.rpm
-        while True:
-            wait_sec = 0.0
-            with self._lock:
-                now = time.monotonic()
-                cutoff = now - 60.0
-                while self._hits and self._hits[0] <= cutoff:
-                    self._hits.popleft()
-                if len(self._hits) < limit:
-                    self._hits.append(now)
-                    return
-                wait_sec = max(0.05, 60.0 - (now - self._hits[0]))
-            await asyncio.sleep(min(wait_sec, 5.0))
-
-
-llm_rpm_limiter = AsyncRPMLimiter()
-
-
-# ---------- LLM Abstraction (enables deterministic fake LLM in tests) ----------
-
-
-@dataclass
-class ToolCallSpec:
-    name: str
-    args: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class LLMResponse:
-    text: str = ""
-    tool_calls: list[ToolCallSpec] = field(default_factory=list)
-    input_tokens: int = 0
-    output_tokens: int = 0
-    raw_model_content: dict[str, Any] | None = None
-
-
-class LLMQuotaError(Exception):
-    """Raised on Gemini 429 quota exhaustion."""
-
-
-class LLMUnavailableError(Exception):
-    """Raised when Gemini API key is missing or the LLM call fails."""
-
-
 LLMCaller = Callable[
     [list[dict[str, Any]], str, list[dict[str, Any]]],
     Awaitable[LLMResponse],
 ]
 
-
-def _default_model_name() -> str:
-    return os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
-
-
-def _extract_retry_delay_seconds(exc: Exception) -> float | None:
-    msg = str(exc)
-    match = re.search(r"retry\s*(?:in|delay)?[\s:='\"]*(\d+(?:\.\d+)?)\s*s", msg, re.I)
-    if match:
-        return float(match.group(1))
-    return None
-
-
-def _is_rate_limit_error(exc: Exception) -> bool:
-    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    if code == 429:
-        return True
-    msg = str(exc).lower()
-    return "429" in msg or "resource_exhausted" in msg or "quota" in msg
-
-
-def _clean_json_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
-    if not isinstance(schema, dict):
-        return {"type": "object", "properties": {}}
-    return {k: v for k, v in schema.items() if k not in ("$schema", "title")}
-
-
-async def call_gemini(
-    contents: list[dict[str, Any]],
-    system_instruction: str,
-    tool_declarations: list[dict[str, Any]],
-) -> LLMResponse:
-    """Invoke Gemini via google-genai (lazy import) with 30s timeout and single 429 retry."""
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise LLMUnavailableError(
-            "GEMINI_API_KEY is not configured. You can still browse and order from the menu."
-        )
-
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(api_key=api_key)
-    model_name = _default_model_name()
-
-    func_decls = [
-        types.FunctionDeclaration(
-            name=decl["name"],
-            description=decl.get("description", ""),
-            parameters_json_schema=_clean_json_schema(decl.get("parameters")),
-        )
-        for decl in tool_declarations
-    ]
-    config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        tools=[types.Tool(function_declarations=func_decls)] if func_decls else None,
-        temperature=0.2,
-    )
-
-    typed_contents = [
-        types.Content.model_validate(item) for item in contents if isinstance(item, dict)
-    ]
-
-    for attempt in range(2):
-        await llm_rpm_limiter.acquire()
-        try:
-            async def _invoke() -> LLMResponse:
-                text_parts: list[str] = []
-                tool_calls: list[ToolCallSpec] = []
-                raw_parts: list[dict[str, Any]] = []
-                in_tokens = 0
-                out_tokens = 0
-
-                stream = await client.aio.models.generate_content_stream(
-                    model=model_name,
-                    contents=typed_contents,
-                    config=config,
-                )
-                async for chunk in stream:
-                    usage = getattr(chunk, "usage_metadata", None)
-                    if usage is not None:
-                        in_tokens = max(in_tokens, int(getattr(usage, "prompt_token_count", 0) or 0))
-                        out_tokens = max(
-                            out_tokens, int(getattr(usage, "candidates_token_count", 0) or 0)
-                        )
-                    candidates = getattr(chunk, "candidates", None) or []
-                    if not candidates:
-                        continue
-                    content = getattr(candidates[0], "content", None)
-                    parts = getattr(content, "parts", None) or []
-                    for part in parts:
-                        raw_parts.append(part.model_dump(exclude_none=True))
-                        p_text = getattr(part, "text", None)
-                        if p_text and not getattr(part, "thought", False):
-                            text_parts.append(p_text)
-                        fc = getattr(part, "function_call", None)
-                        if fc is not None:
-                            tool_calls.append(
-                                ToolCallSpec(
-                                    name=str(getattr(fc, "name", "")),
-                                    args=dict(getattr(fc, "args", None) or {}),
-                                )
-                            )
-
-                raw_content = {"role": "model", "parts": raw_parts} if raw_parts else None
-                return LLMResponse(
-                    text="".join(text_parts),
-                    tool_calls=tool_calls,
-                    input_tokens=in_tokens,
-                    output_tokens=out_tokens,
-                    raw_model_content=raw_content,
-                )
-
-            return await asyncio.wait_for(_invoke(), timeout=LLM_TIMEOUT_SECONDS)
-
-        except asyncio.TimeoutError as exc:
-            raise LLMUnavailableError("Genie took too long to respond (timeout).") from exc
-        except Exception as exc:
-            if _is_rate_limit_error(exc):
-                delay = _extract_retry_delay_seconds(exc)
-                if attempt == 0 and delay is not None and delay <= 10.0:
-                    logger.warning("Gemini 429; retrying once after %.1fs", delay)
-                    await asyncio.sleep(delay)
-                    continue
-                raise LLMQuotaError(
-                    "Genie's free AI quota is used up (resets at midnight PT). "
-                    "You can still browse and order from the menu."
-                ) from exc
-            logger.exception("Gemini call failed: %s", exc)
-            raise LLMUnavailableError(f"AI service error: {exc}") from exc
-
-    raise LLMQuotaError(
-        "Genie's free AI quota is used up (resets at midnight PT). "
-        "You can still browse and order from the menu."
-    )
+# Backward-compatible alias pointing to the centralized multi-provider gateway
+call_gemini = call_llm
 
 
 # ---------- Helpers ----------
@@ -598,7 +406,7 @@ async def stream_agent_turn(
     llm_calls = 0
     llm_tool_calls = 0
     code_tool_calls = 0
-    caller = llm_caller or call_gemini
+    caller = llm_caller or call_llm
 
     # 1. Load & verify session ownership
     with SessionLocal() as db:
@@ -837,6 +645,11 @@ async def stream_agent_turn(
                         llm_calls += 1
                         try:
                             resp = await caller(history, system_instruction, tool_decls)
+                        except LLMClientError as exc:
+                            _save()
+                            yield _sse("error", {"code": "INVALID_REQUEST", "message": str(exc)})
+                            yield _done_event()
+                            return
                         except LLMQuotaError as exc:
                             _save()
                             yield _sse("error", {"code": "AI_QUOTA", "message": str(exc)})

@@ -13,21 +13,27 @@ flowchart LR
 
     subgraph Render["Render Free — Single FastAPI Process (Python 3.12.13)"]
         REST["/api/* REST + SSE\nbackend/main.py"]
-        Agent["Genie Agent Loop\nbackend/agent.py\n(google-genai, no framework)"]
+        Agent["Genie Agent Loop\nbackend/agent.py\n(hand-written, no framework)"]
+        GW["LLM Fallback Gateway\nbackend/llm_gateway.py\n(Gemini -> OpenAI -> Grok)"]
         MCP["/mcp Streamable HTTP\nbackend/mcp_server.py\n(mcp==2.4.0, 10 tools)"]
         Sec["Auth & TokenVerifier\nbackend/security.py"]
         Comm["Commerce Layer\nbackend/commerce.py\n(single choke point)"]
         Guard["Guardrails & Sanitiser\nbackend/guardrails.py"]
     end
 
-    Gemini["Gemini API\n(free tier, 15 RPM)"]
+    Gemini["Google Gemini API\n(Primary · Priority 1)"]
+    OpenAI["OpenAI API\n(Fallback 1 · Priority 2)"]
+    Grok["xAI Grok API\n(Fallback 2 · Priority 3)"]
     DB[("Neon Postgres Free\n(SQLite locally & tests)")]
 
     Browser -- "HTTPS + Bearer\nCORS exact-origin" --> REST
     Browser -- "fetch SSE + Bearer" --> Agent
     ExtMCP -- "Streamable HTTP + Bearer" --> MCP
     Agent -- "MCP client (user token)\nhttp://127.0.0.1:$PORT/mcp" --> MCP
-    Agent -- "Streaming tool loop" --> Gemini
+    Agent -- "call_llm()" --> GW
+    GW -- "1. Primary" --> Gemini
+    GW -- "2. Fallback" --> OpenAI
+    GW -- "3. Fallback" --> Grok
     REST --> Sec
     MCP --> Sec
     REST --> Comm
@@ -49,7 +55,8 @@ sequenceDiagram
     participant A as backend/agent.py
     participant MCP as /mcp (Streamable HTTP)
     participant C as backend/commerce.py
-    participant G as Gemini API
+    participant GW as backend/llm_gateway.py
+    participant G as Gemini -> OpenAI -> Grok
 
     U->>API: POST /api/chat {message, session_id?} + Bearer
     API->>A: stream_agent_turn(user_id, user_token, message)
@@ -65,8 +72,10 @@ sequenceDiagram
         A->>MCP: prefetch get_profile() & view_cart()
         A->>MCP: list_tools() (filters out place_order)
         loop max 6 iterations
-            A->>G: generate_content_stream(history, system_prompt, tool_decls)
-            G-->>A: text and/or function_calls
+            A->>GW: call_llm(history, system_prompt, tool_decls)
+            GW->>G: Try Gemini -> OpenAI -> Grok (sequential, bounded)
+            G-->>GW: Normalized LLMResponse (or graceful error)
+            GW-->>A: text and/or function_calls
             A->>A: Code gates (strip user_id, block place_order, gate cancel_order, cap clarify=1, merge restrictions)
             A->>MCP: call_tool(name, merged_args)
             MCP->>C: domain function
@@ -80,6 +89,65 @@ sequenceDiagram
         A-->>U: SSE text, done (usage, latency_ms, est_cost_usd)
     end
 ```
+
+---
+
+## B2. Multi-Provider LLM Fallback Gateway (`backend/llm_gateway.py`)
+
+`backend/agent.py` calls the centralized `call_llm()` entrypoint (`LLMFallbackGateway.generate()`) instead of invoking any provider SDK directly. This preserves the existing frontend and REST/SSE contracts completely.
+
+```mermaid
+flowchart TD
+    Req["User Request -> /api/chat -> backend/agent.py"]
+    GW["LLMFallbackGateway (backend/llm_gateway.py)"]
+    Gem{"1. Gemini\n(GEMINI_API_KEY)"}
+    OAI{"2. OpenAI\n(OPENAI_API_KEY)"}
+    Grk{"3. Grok / xAI\n(XAI_API_KEY)"}
+    Norm["Normalized LLMResponse\n(text, tool_calls, tokens, provider, latency_ms)"]
+    Err["Graceful Error\n(LLMQuotaError / LLMUnavailableError)"]
+    ClientErr["Non-Retryable LLMClientError\n(No Fallback)"]
+    Flow["Existing Agent Loop & SSE Stream"]
+
+    Req --> GW
+    GW --> Gem
+    Gem -- "Success" --> Norm
+    Gem -- "400/422 / Validation" --> ClientErr
+    Gem -- "Retryable Error / Unconfigured" --> OAI
+    OAI -- "Success" --> Norm
+    OAI -- "400/422 / Validation" --> ClientErr
+    OAI -- "Retryable Error / Unconfigured" --> Grk
+    Grk -- "Success" --> Norm
+    Grk -- "400/422 / Validation" --> ClientErr
+    Grk -- "Failure / Unconfigured" --> Err
+    Norm --> Flow
+```
+
+### Provider Responsibility
+
+| Provider | Adapter Class | Role | Priority | Default Model (Env Override) |
+| --- | --- | --- | --- | --- |
+| Google Gemini | `GeminiProvider` (`google-genai`) | Primary provider | 1 | `gemini-3.5-flash-lite` (`GEMINI_MODEL`) |
+| OpenAI | `OpenAIProvider` (`openai`) | Fallback provider | 2 | `gpt-6-luna` (`OPENAI_MODEL`) |
+| Grok (xAI) | `GrokProvider` (`openai`, `base_url=https://api.grok.com/v1`) | Secondary fallback | 3 | `grok-4.7` (`GROK_MODEL`) |
+
+- **Missing credentials:** Unconfigured providers are logged and skipped without crashing startup or stalling requests.
+- **Format normalization:** Canonical persisted history remains Gemini-style `Content` dicts (preserving Gemini 3 thought signatures). `_gemini_history_to_openai_messages()` and `_tool_decls_to_openai_tools()` translate seamlessly for OpenAI and Grok on mid-conversation fallback; `_build_canonical_model_content()` converts responses back so the next turn starts cleanly at Gemini again.
+- **Bounded retries:** At most **1 attempt per configured provider** per request (`max_retries=0` on `AsyncOpenAI`), bounded by `LLM_TIMEOUT_SECONDS` (default `30s`), with no delay between providers.
+
+### Failure Classification (`classify_provider_error`)
+
+- **Triggers fallback (`retryable=True`):** HTTP `429` (rate limit / quota exhaustion / credits), HTTP `500`/`502`/`503`/`504` (server/service unavailable), timeouts (`asyncio.TimeoutError`, `APITimeoutError`), connection/network failures (`APIConnectionError`, `ConnectionError`, `OSError`), and HTTP `401`/`403` (logged at `ERROR` as auth/config failure; never retried on the same provider).
+- **Does NOT trigger fallback (`retryable=False`):** Ordinary application/validation errors (`LLMClientError`, `ValueError`, `TypeError`, HTTP `400`/`422`), raised immediately as `LLMClientError`.
+
+### Observability & Safe Logging
+
+Every call logs through `twiggy.llm_gateway`:
+- Which provider was attempted (and model name),
+- Any skipped unconfigured provider or failure reason (`quota`, `rate_limit`, `timeout`, `server_error`, `connection`, `auth`),
+- Fallback transitions (`Falling back to OpenAI` / `Grok`),
+- Successful provider, execution latency (`latency_ms`), `fallback_attempts`, and token usage when returned by the provider.
+
+`_scrub_secrets()` strips `Bearer ...`, `AIza...`, `sk-...`, and `xai-...` tokens before logging. User prompts, authorization headers, API keys, and full conversation histories are never logged.
 
 ---
 
@@ -109,7 +177,7 @@ sequenceDiagram
 | **Concurrency** | Postgres uses `SELECT ... FOR UPDATE`; SQLite uses a process-local lock in `place_order` plus WAL + `busy_timeout=15000` to prevent `SHARED → RESERVED` deadlocks. |
 | **Prompt-Injection Defence** | (1) Authority separation (safety reads typed columns only); (2) capability bounding (no `user_id`, no `place_order` in LLM, cancel gate); (3) minimal exposure (no descriptions in search, `description_untrusted` in menu); (4) `<tool_data nonce="...">` framing with `</tool_data` breakout escaping; (5) seed-time sentence sanitiser (`description_safe`, `injection_flagged` across all 8 flagged restaurants). |
 | **Group-Order Isolation** | `GET /api/group/{code}` requires authentication (401 otherwise). Each participant's additions pass *their own* diet/allergen guardrails. `PATCH`/`DELETE /api/group/{code}/items/{dish_id}` scopes strictly to `added_by_user_id == current_user.id` (403 on foreign lines). Any mutation bumps `cart.version` and supersedes the owner's previews. Only the cart owner can preview and place the final order. |
-| **CORS & Rate Limiting** | Exact-origin `CORSMiddleware` (no wildcard, no cookies). In-memory per-IP sliding-window limiters on signup, login, and `/api/eval/token`, plus `AsyncRPMLimiter` (`LLM_RPM=15`) on Gemini calls. |
+| **CORS & Rate Limiting** | Exact-origin `CORSMiddleware` (no wildcard, no cookies). In-memory per-IP sliding-window limiters on signup, login, and `/api/eval/token`, plus `AsyncRPMLimiter` (`LLM_RPM=15`) in `llm_gateway.py` for Gemini free-tier calls. |
 
 ---
 
@@ -135,5 +203,5 @@ flowchart TB
     Render -- "pool_size=3, pre_ping, recycle=240" --> Neon
 ```
 
-- **Cold Starts:** Render Free sleeps after 15 min idle (~60 s wake). `GET /api/health` intentionally skips the DB so keep-warm pings preserve Neon's 100 CU-hours. `google-genai` is imported lazily to speed up boot.
+- **Cold Starts:** Render Free sleeps after 15 min idle (~60 s wake). `GET /api/health` intentionally skips the DB so keep-warm pings preserve Neon's 100 CU-hours. `google-genai` and `openai` are both imported lazily inside their provider adapters to speed up boot.
 - **Stateless Design:** Sessions, carts, previews, orders, and lazy order-lifecycle timelines are all persisted in the DB, so restarts and sleeps lose zero state.

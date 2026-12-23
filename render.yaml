@@ -21,8 +21,14 @@ services:
         value: "1.0"
       - key: LLM_RPM
         value: "15"
+      - key: LLM_TIMEOUT_SECONDS
+        value: "30"
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
+      - key: OPENAI_MODEL
+        value: gpt-6-luna
+      - key: GROK_MODEL
+        value: grok-4.7
       # Set these in the Render dashboard (never commit secrets):
       - key: DATABASE_URL
         sync: false
@@ -31,4 +37,8 @@ services:
       - key: FRONTEND_ORIGIN
         sync: false
       - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: XAI_API_KEY
         sync: false

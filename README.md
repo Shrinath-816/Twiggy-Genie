@@ -5,7 +5,7 @@ A safety-first, zero-cost AI food-ordering platform built for **India AI Open Ha
 Twiggy Genie combines three pieces inside a single FastAPI service:
 1. A **Commerce REST API** (`/api/*`) with server-enforced diet, allergen, budget, and confirmation guardrails.
 2. A **remote MCP server** (`/mcp`, Streamable HTTP, per-user Bearer auth, 10 typed tools) compatible with MCP Inspector, Cursor, and Claude Desktop.
-3. **Genie**, a web AI ordering agent (`/api/chat` SSE) powered by a hand-written tool-calling loop on `google-genai` that drives the *same* `/mcp` tools—with `place_order` kept strictly out of the LLM's hands.
+3. **Genie**, a web AI ordering agent (`/api/chat` SSE) powered by a hand-written tool-calling loop routed through a centralized **Multi-Provider LLM Fallback Gateway** (`Gemini → OpenAI → Grok`) that drives the *same* `/mcp` tools—with `place_order` kept strictly out of the LLM's hands.
 
 ---
 
@@ -19,7 +19,12 @@ LLM-powered ordering agents can skip confirmations, hallucinate items, ignore di
 - **Commerce & Catalogue:** 120 restaurants and 3,000 dishes across 6 cities (Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune), Haversine ETA, `spice_level` **0–5**, closed-restaurant blocking (`is_open=false`), overnight `open_hours` support, lazy order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` / `CANCELLED`), and real-time SSE tracking.
 - **Guardrails in Code:** Diet matrix (`jain ⊂ veg ⊂ eggetarian ⊂ nonveg`), 7-allergen vocabulary with English/Hinglish synonyms, tighten-only merging, `max_total` enforcement, two-step confirmation above **₹2,000** (or `default_budget`) with persisted `amount_challenged_at`, single-use 192-bit `cnf_` confirmation IDs bound to `user_id` + `cart_id` + `cart_version` + 10 min expiry, and sentence-level prompt-injection sanitisation across all 8 flagged restaurants.
 - **Remote MCP Server (`/mcp`):** Official `mcp==2.4.0` Streamable HTTP with `TokenVerifier`, `TransportSecuritySettings` host protection (prevents HTTP 421), RFC 9728 metadata, and 10 typed tools.
-- **Genie Agent (`/api/chat` SSE):** Hand-written loop over `google-genai` (no LangChain/LangGraph), prefetches profile & cart to conserve free-tier quota, wraps tool outputs in `<tool_data nonce="...">` tags, handles pure `"yes"` / `"haan"` deterministically with **0 LLM calls**, and degrades gracefully on 429 (`AI_QUOTA`).
+- **Genie Agent (`/api/chat` SSE):** Hand-written loop (no LangChain/LangGraph), prefetches profile & cart to conserve free-tier quota, wraps tool outputs in `<tool_data nonce="...">` tags, handles pure `"yes"` / `"haan"` deterministically with **0 LLM calls**, and degrades gracefully if all providers fail.
+- **Multi-Provider LLM Fallback Gateway (`backend/llm_gateway.py`):**
+  - Strict execution priority on every request: **Google Gemini** (primary) → **OpenAI** (first fallback) → **xAI Grok** (second fallback).
+  - Automatically switches providers on quota exhaustion, rate limits (429), timeouts, connection/network failures, 5xx errors, or provider auth/config errors (without retrying invalid credentials).
+  - Centralized provider management with normalized responses and secret-scrubbed logs—**no frontend changes required**.
+  - Unconfigured fallback providers are skipped cleanly; graceful error returned when all configured providers are unavailable.
 - **React 19 Web App:** 3-pane desktop / tabbed mobile UI with saffron theme, **dark mode** (OS-aware + `localStorage`), server-wake banner, Account screen (profile edit, MCP tokens + client configs, full order history), **G2 Usuals** welcome card, **G3 Tracking** updates in chat, **Group Orders** (`?group=CODE` with per-participant guardrails & individual subtotals), and **native Web Speech voice** input/output (`en-IN` / `hi-IN`).
 - **Works Without the LLM:** Browse, Cart, Preview, Confirm, and Track all operate directly over REST.
 
@@ -33,7 +38,7 @@ LLM-powered ordering agents can skip confirmations, hallucinate items, ignore di
 | Backend | Python 3.12.13, FastAPI, Uvicorn, SQLAlchemy 2, `psycopg[binary]`, `argon2-cffi` (Render Free) |
 | Database | SQLite (local/tests), Neon Postgres Free (production) |
 | MCP | Official Python SDK `mcp==2.4.0` (Streamable HTTP) |
-| LLM | `google-genai` (`gemini-3.5-flash-lite` free tier, hand-written tool loop) |
+| LLM Gateway | Centralized fallback: `google-genai` (`gemini-3.5-flash-lite`) → `openai` (`gpt-6-luna`) → xAI Grok (`grok-4.7`) |
 | Voice | Browser Web Speech API (`SpeechRecognition` & `speechSynthesis`) |
 | Testing & CI | `pytest`, `httpx2`, GitHub Actions |
 
@@ -53,7 +58,8 @@ twiggy-genie/
 │   ├── guardrails.py    # Pure safety functions, Hinglish extractors, injection sanitiser
 │   ├── commerce.py      # Single business-logic choke point
 │   ├── mcp_server.py    # MCPServer + 10 typed tools (Streamable HTTP)
-│   ├── agent.py         # Hand-written Gemini loop over /mcp + deterministic yes path
+│   ├── llm_gateway.py   # Centralized Gemini -> OpenAI -> Grok fallback gateway
+│   ├── agent.py         # Hand-written tool loop over /mcp + deterministic yes path
 │   └── requirements.txt
 ├── frontend/
 │   ├── src/
@@ -72,6 +78,7 @@ twiggy-genie/
 │   ├── test_api.py           # REST, auth, confirmation, lifecycle, SSE tests
 │   ├── test_mcp.py           # MCP tools, auth, 421, traps, replay/concurrency attacks
 │   ├── test_agent.py         # Fake-LLM agent tests against real live /mcp
+│   ├── test_llm_gateway.py   # Mocked Gemini -> OpenAI -> Grok fallback gateway tests
 │   ├── test_day4.py          # Token status/revocation, usuals is_open, eval oracle
 │   ├── test_group_orders.py  # Group cart isolation, subtotals, owner confirmation
 │   ├── eval.py               # 40-intent eval suite (--mode mock | --mode live)
@@ -139,12 +146,23 @@ Only the variables actually read by the codebase are listed below:
 | `ENFORCE_OPEN_HOURS` | Backend | `false` | Optional IST `open_hours` check (handles `18:00-02:00` wraparound) |
 | `SIM_SCALE` | Backend | `1.0` | Scales order simulator prep/travel durations |
 | `LLM_RPM` | Backend | `15` | In-process Gemini rate-limit pacing |
-| `GEMINI_API_KEY` | Backend | *(empty)* | Free-tier AI Studio key for `/api/chat` |
-| `GEMINI_MODEL` | Backend | `gemini-3.5-flash-lite` | Gemini model ID |
+| `LLM_TIMEOUT_SECONDS` | Backend | `30` | Per-provider request timeout in seconds |
+| `GEMINI_API_KEY` | Backend | *(empty)* | **Primary LLM (mandatory for AI chat):** Google Gemini API key |
+| `GEMINI_MODEL` | Backend | `gemini-3.5-flash-lite` | Configurable Gemini model |
+| `OPENAI_API_KEY` | Backend | *(empty)* | **Optional Fallback 1:** OpenAI API key (skipped if unset) |
+| `OPENAI_MODEL` | Backend | `gpt-6-luna` | Configurable OpenAI model |
+| `XAI_API_KEY` | Backend | *(empty)* | **Optional Fallback 2:** xAI Grok API key (skipped if unset) |
+| `GROK_MODEL` | Backend | `grok-4.7` | Configurable xAI Grok model |
 | `INTERNAL_MCP_URL` | Backend | *(auto-derived)* | Optional override for Genie's self-connection to `/mcp` |
 | `LOG_LEVEL` | Backend | `INFO` | Backend & MCP log level |
 | `ORDER_SSE_POLL_SECONDS` | Backend | `1.0` | SSE polling interval for `/api/orders/{id}/events` |
 | `VITE_API_URL` | Frontend | `http://localhost:8000` | Backend origin used by the React SPA |
+
+> **Configuring in Render:** Add `GEMINI_API_KEY` (and optional `OPENAI_API_KEY` / `XAI_API_KEY`) as secret environment variables in the Render dashboard (`sync: false` in `render.yaml`). Never commit real keys or example secrets to git. Missing optional fallback credentials do not prevent the backend from starting.
+
+## Reliability
+
+Routing every chat completion through `backend/llm_gateway.py` removes the single-provider failure mode of relying solely on Gemini's free tier. Every new request still tries **Gemini → OpenAI → Grok** in strict priority order, switching immediately on retryable provider errors (429/quota, timeouts, connection errors, 5xx) and skipping unconfigured fallback providers. This improves application availability and reduces dependency on any single provider—though it does not guarantee zero downtime if all configured providers or the hosting platform are simultaneously unavailable. Even if every LLM provider fails, Browse, Cart, Preview, Confirm, and Track remain fully functional over REST.
 
 ---
 
