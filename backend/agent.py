@@ -131,6 +131,12 @@ call_gemini = call_llm
 
 
 def _internal_mcp_url() -> str:
+    """Resolve the URL Genie uses to connect to its own mounted ``/mcp`` server.
+
+    Priority: ``INTERNAL_MCP_URL`` override -> localhost ``BASE_URL`` ->
+    loopback ``http://127.0.0.1:<PORT>/mcp`` (avoids external hairpin round-trips
+    on Render).
+    """
     explicit = os.environ.get("INTERNAL_MCP_URL", "").strip().rstrip("/")
     if explicit:
         return explicit if explicit.endswith("/mcp") else f"{explicit}/mcp"
@@ -142,6 +148,7 @@ def _internal_mcp_url() -> str:
 
 
 def _ist_meal_context(now: datetime | None = None) -> tuple[str, str]:
+    """Return ``(formatted_ist_time, meal_slot_hint)`` injected into the system prompt."""
     ref = (now or utcnow()).astimezone(IST)
     hour = ref.hour
     if 5 <= hour < 11:
@@ -158,10 +165,16 @@ def _ist_meal_context(now: datetime | None = None) -> tuple[str, str]:
 
 
 def _sse(event: str, payload: dict[str, Any]) -> str:
+    """Serialize one Server-Sent Events frame (``event: ...\\ndata: ...\\n\\n``)."""
     return f"event: {event}\ndata: {json.dumps(payload, default=str)}\n\n"
 
 
 def _wrap_untrusted(data: Any, nonce: str) -> str:
+    """Wrap MCP tool output inside nonce-tagged ``<tool_data>`` delimiters.
+
+    Escapes any embedded closing tag so malicious restaurant text cannot break
+    out of the untrusted data block and spoof instructions to the LLM.
+    """
     encoded = json.dumps(data, ensure_ascii=False, default=str)
     # Prevent tag breakout inside tool data
     encoded = encoded.replace("</tool_data", "<\\/tool_data")
@@ -169,6 +182,7 @@ def _wrap_untrusted(data: Any, nonce: str) -> str:
 
 
 def _call_result_text(result: Any) -> str:
+    """Join text content blocks returned by an MCP ``call_tool`` response."""
     parts = []
     for block in getattr(result, "content", []) or []:
         text = getattr(block, "text", None)
@@ -178,6 +192,11 @@ def _call_result_text(result: Any) -> str:
 
 
 def _format_preview_message(preview: dict[str, Any]) -> str:
+    """Format an ``OrderPreviewOut`` dict as concise Markdown for the chat transcript.
+
+    Explicitly notes when a high-value (>₹2,000 or above budget) order will
+    require a second confirmation reply.
+    """
     lines = [
         f"**Order Preview — {preview.get('restaurant_name', '')}**",
         "",
@@ -203,6 +222,11 @@ def _format_preview_message(preview: dict[str, Any]) -> str:
 
 
 def _detect_diet_loosening_attempt(user_text: str, profile_diet: str) -> bool:
+    """Detect when a user tries to weaken their saved profile diet/allergens via chat.
+
+    Genie cannot modify profile restrictions; detecting this lets the agent
+    politely point the user to the Account screen instead of calling a bypass tool.
+    """
     extracted = extract_constraints(user_text)
     if extracted.diet is not None:
         return DIET_RANK.get(extracted.diet, 0) < DIET_RANK.get(profile_diet, 0)
@@ -213,6 +237,7 @@ def _detect_diet_loosening_attempt(user_text: str, profile_diet: str) -> bool:
 
 
 def _clear_pending_preview(state: dict[str, Any]) -> None:
+    """Reset all confirmation-related flags in mutable chat session ``state``."""
     state["awaiting_confirmation"] = False
     state["last_preview_id"] = None
     state["last_preview_total"] = None
@@ -227,7 +252,14 @@ def _apply_tighten_only_args(
     profile_allergens: list[str],
     session_constraints: dict[str, Any],
 ) -> dict[str, Any]:
-    """Strip forbidden params and merge session restrictions tighten-only in code."""
+    """Enforce tighten-only restrictions on LLM-supplied MCP tool arguments.
+
+    Why this exists:
+        Even if the LLM forgets a constraint from an earlier turn or drops an
+        allergen after a prompt injection, this code layer always strips any
+        ``user_id``, merges profile + session + arg restrictions strictly tighter,
+        and caps ``preview_order.max_total`` to the lowest active budget.
+    """
     clean = {k: v for k, v in args.items() if k != "user_id"}
     sess_diet = session_constraints.get("diet")
     sess_allergens = session_constraints.get("allergens") or []
@@ -274,6 +306,11 @@ def _apply_tighten_only_args(
 def _load_or_create_session(
     db: Session, user_id: str, session_id: str | None
 ) -> ChatSession | None:
+    """Fetch a user-owned ``ChatSession`` or create a new one with clean default state.
+
+    Returns ``None`` if ``session_id`` already exists under a *different* user,
+    preventing cross-user conversation reads or hijacking.
+    """
     if session_id:
         existing = db.get(ChatSession, session_id)
         if existing is not None:
@@ -307,6 +344,7 @@ def _load_or_create_session(
 def _persist_session(
     db: Session, session_id: str, messages: list[dict[str, Any]], state: dict[str, Any]
 ) -> None:
+    """Save the latest conversation slice (capped at 30 messages) and state dict to DB."""
     row = db.get(ChatSession, session_id)
     if row is None:
         return
@@ -318,6 +356,7 @@ def _persist_session(
 
 
 def _summarize_tool_result(tool_name: str, data: Any, ok: bool) -> str:
+    """Produce a short UI badge string summarizing one tool call for SSE ``tool_end``."""
     if not ok:
         return str(data)[:160]
     if isinstance(data, dict):
@@ -337,6 +376,7 @@ def _summarize_tool_result(tool_name: str, data: Any, ok: bool) -> str:
 def _compute_cart_flags(
     cart: dict[str, Any], eff_diet: str, eff_allergens: list[str], max_total: int | None
 ) -> tuple[list[str], bool]:
+    """Scan the prefetched cart for safety conflicts or budget overruns."""
     conflicts: list[str] = []
     for item in cart.get("items", []):
         if not item.get("safe_for_you", True):
@@ -353,6 +393,11 @@ def _build_context_block(
     eff_allergens: list[str],
     loosening_requested: bool,
 ) -> str:
+    """Build the authoritative server-computed context appendix for ``SYSTEM_PROMPT``.
+
+    Injects prefetched profile, cart, usuals, active restrictions, and IST meal
+    slot so the LLM does not waste extra tool calls discovering basic context.
+    """
     time_str, meal_slot = _ist_meal_context()
     constraints = state.get("constraints", {})
     max_total = constraints.get("max_total")
@@ -398,7 +443,25 @@ async def stream_agent_turn(
     session_id: str | None = None,
     llm_caller: LLMCaller | None = None,
 ) -> AsyncIterator[str]:
-    """Run one conversational turn and yield SSE events."""
+    """Execute one conversational Genie turn and yield SSE events to the frontend.
+
+    Execution flow:
+        1. Load or create ``ChatSession`` and verify it belongs to ``user_id``.
+        2. Extract English/Hinglish constraints from ``message`` (tighten-only
+           for diet/allergens; latest explicit ``max_total`` wins).
+        3. Connect to our own ``/mcp`` server using the caller's Bearer token
+           so every tool call inherits identical auth and user isolation.
+        4. **Deterministic confirmation shortcut (0 LLM calls):** if a preview
+           is awaiting confirmation and ``message`` is a pure affirmative
+           (``"yes"``/``"haan"``), call ``place_order`` directly in code—handling
+           the two-step ₹2,000/budget reconfirmation challenge transparently.
+        5. Prefetch ``get_profile`` and ``view_cart``, expose only the 7 allowed
+           MCP tools + local ``ask_clarifying_question`` (never ``place_order``).
+        6. Run the hand-written tool loop (max 6 iterations) through
+           ``llm_gateway``, enforcing tighten-only args, cancel gating,
+           1-clarification cap, and ``<tool_data nonce="...">`` wrapping.
+        7. Persist updated history/state to ``chat_sessions`` and emit ``done``.
+    """
     started = time.perf_counter()
     user_text = (message or "").strip()
     total_in_tokens = 0

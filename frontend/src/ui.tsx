@@ -117,6 +117,7 @@ export function VegMark({ vegType }: { vegType: VegType }) {
   );
 }
 
+/** Render flame icons for the dataset's full 0–5 spice scale ("No spice" for level 0). */
 export function SpiceMeter({ level }: { level: number }) {
   const clamped = Math.max(0, Math.min(5, Math.round(level)));
   if (clamped === 0) {
@@ -139,6 +140,7 @@ export function SpiceMeter({ level }: { level: number }) {
   );
 }
 
+/** Quantity control bounded to 0..20 to match backend `MAX_ITEM_QTY` (0 removes the line). */
 export function Stepper({
   value,
   onChange,
@@ -184,6 +186,7 @@ export function Spinner({ label }: { label?: string }) {
   );
 }
 
+/** Blocking modal dialog used to confirm destructive or sensitive actions (e.g. replace cart, cancel). */
 export function ConfirmDialog({
   open,
   title,

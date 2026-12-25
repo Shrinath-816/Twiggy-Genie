@@ -101,6 +101,13 @@ function formatPriceBand(band: number): string {
   return "₹".repeat(Math.max(1, Math.min(4, band)));
 }
 
+/**
+ * Main authenticated workspace combining three synchronized panes:
+ * - Chat: streams SSE turns from `/api/chat` with voice I/O, usuals, and tracking updates.
+ * - Browse: queries `/api/restaurants` & menus directly over REST (works without an LLM).
+ * - Cart / Group / Track: handles solo or shared `?group=CODE` carts, explicit confirmation
+ *   previews (including the two-step >₹2,000 / budget challenge), and live order SSE.
+ */
 export function GenieScreen({
   user,
   meta,
@@ -175,6 +182,7 @@ export function GenieScreen({
   const [replacePrompt, setReplacePrompt] = useState<{ dishId: string; msg: string } | null>(null);
   const seenTrackingKeysRef = useRef<Set<string>>(new Set());
 
+  /** Append a deduplicated order-status card into the chat feed (keyed by `orderId:status`). */
   const postTrackingMessage = (order: OrderOut) => {
     const key = `${order.id}:${order.status}`;
     if (seenTrackingKeysRef.current.has(key)) return;
@@ -217,6 +225,7 @@ export function GenieScreen({
     }
   };
 
+  /** Fetch a shared group cart by code and sync `?group=CODE` into the browser URL. */
   const loadGroupCart = async (code: string) => {
     const cleaned = code.trim().toUpperCase();
     if (!cleaned) return;
@@ -288,6 +297,7 @@ export function GenieScreen({
       .catch(() => {});
   }, []);
 
+  // Open a header-authenticated SSE stream until the active order reaches a terminal state.
   // Live SSE tracking for active order (G3: posts deduplicated status updates in chat)
   useEffect(() => {
     if (!activeOrder || activeOrder.status === "DELIVERED" || activeOrder.status === "CANCELLED") {
@@ -321,6 +331,10 @@ export function GenieScreen({
     }
   };
 
+  /**
+   * Toggle browser SpeechRecognition. Transcripts fill `chatInput` instead of
+   * auto-sending so users can review/edit text and keep confirmation explicit.
+   */
   const toggleListening = () => {
     setVoiceError(null);
     if (listening) {
@@ -367,6 +381,7 @@ export function GenieScreen({
     }
   };
 
+  /** Toggle native SpeechSynthesis for one assistant reply (stops any prior utterance first). */
   const toggleSpeak = (msgId: string, text: string) => {
     if (speakingMsgId === msgId) {
       stopSpeaking();
@@ -391,6 +406,10 @@ export function GenieScreen({
     }
   };
 
+  /**
+   * Add one dish to either the caller's solo cart or a joined friend's group cart.
+   * For solo/owner carts, catches `DIFFERENT_RESTAURANT` to show the replace-cart dialog.
+   */
   const handleAddDish = async (dishId: string, replaceCart = false) => {
     setCartBusy(true);
     try {
@@ -455,6 +474,11 @@ export function GenieScreen({
     }
   };
 
+  /**
+   * Execute `place_order` using the preview's single-use `confirmation_id`.
+   * On `AMOUNT_CONFIRMATION_REQUIRED` (>₹2,000 or above budget), keeps the dialog
+   * open with `amountChallengeTotal` set so the next click passes `confirmed_total`.
+   */
   const handleConfirmPlaceOrder = async () => {
     if (!preview) return;
     setOrderBusy(true);
@@ -500,6 +524,11 @@ export function GenieScreen({
     }
   };
 
+  /**
+   * Send a chat turn to `POST /api/chat` and fold streamed SSE events into UI state.
+   * Events: `text`, `tool_start`/`tool_end` (trace badges), `clarify` (option chips),
+   * `cart`, `preview`, `order` (triggers tracking card + refreshes usuals), `error`, `done`.
+   */
   const sendChatMessage = async (text: string) => {
     const trimmed = text.trim();
     if (!trimmed || chatBusy) return;

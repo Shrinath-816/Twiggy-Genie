@@ -72,6 +72,7 @@ logger = logging.getLogger("twiggy.main")
 
 
 def _allowed_origins() -> list[str]:
+    """Build the exact CORS origin list (no wildcard) from ``FRONTEND_ORIGIN`` + local dev."""
     origins: list[str] = []
     frontend_origin = os.environ.get("FRONTEND_ORIGIN", "").strip().rstrip("/")
     if frontend_origin:
@@ -83,6 +84,7 @@ def _allowed_origins() -> list[str]:
 
 
 def _user_profile(db: Session, user: User, *, include_usuals: bool = False) -> UserProfile:
+    """Serialize a ``User`` ORM row to ``UserProfile``, optionally attaching guardrail-safe usuals."""
     usuals = commerce.compute_usuals(db, user) if include_usuals else None
     return UserProfile(
         id=user.id,
@@ -103,6 +105,7 @@ def _user_profile(db: Session, user: User, *, include_usuals: bool = False) -> U
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Run startup/shutdown tasks: schema init, idempotent seed, and MCP session manager."""
     init_db()
     with SessionLocal() as db:
         seed_database(db, only_if_empty=True)
@@ -125,6 +128,7 @@ app.add_middleware(
 
 @app.exception_handler(CommerceError)
 async def commerce_error_handler(_request: Request, exc: CommerceError) -> JSONResponse:
+    """Convert domain ``CommerceError`` exceptions into uniform ``{code, message}`` JSON."""
     return JSONResponse(
         status_code=exc.status_code,
         content={"code": exc.code, "message": exc.message},
@@ -136,6 +140,10 @@ async def commerce_error_handler(_request: Request, exc: CommerceError) -> JSONR
 
 @app.get("/api/health")
 def health(deep: int = Query(default=0)) -> dict[str, object]:
+    """Liveness probe (skips DB by default so Render keep-warm preserves Neon CU-hours).
+
+    Pass ``?deep=1`` to also run ``SELECT 1`` against the database.
+    """
     payload: dict[str, object] = {"status": "ok"}
     if deep == 1:
         with engine.connect() as conn:
@@ -149,6 +157,10 @@ def health(deep: int = Query(default=0)) -> dict[str, object]:
 
 @app.post("/api/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
 def signup(body: SignupRequest, request: Request, db: Session = Depends(get_db)) -> AuthResponse:
+    """Register a new user account, hash password with Argon2, and issue a 14-day session token.
+
+    State changes: inserts a ``users`` row and an ``api_tokens(kind="session")`` row.
+    """
     auth_rate_limiter.check(f"signup:{client_ip(request)}")
     existing = db.scalar(select(User).where(User.email == body.email))
     if existing is not None:
@@ -186,6 +198,11 @@ def signup(body: SignupRequest, request: Request, db: Session = Depends(get_db))
 
 @app.post("/api/auth/login", response_model=AuthResponse)
 def login(body: LoginRequest, request: Request, db: Session = Depends(get_db)) -> AuthResponse:
+    """Verify email/password (Argon2) and issue a fresh 14-day session token.
+
+    Uses the same 401 message for unknown emails and wrong passwords to avoid
+    email-enumeration leaks.
+    """
     auth_rate_limiter.check(f"login:{client_ip(request)}")
     user = db.scalar(select(User).where(User.email == body.email))
     if user is None or not verify_password(user.password_hash, body.password):
@@ -204,6 +221,7 @@ def logout(
     auth: tuple[User, ApiToken] = Depends(get_current_auth),
     db: Session = Depends(get_db),
 ) -> dict[str, bool]:
+    """Delete only the current bearer token row from ``api_tokens`` (other sessions stay valid)."""
     _, token_row = auth
     db.delete(token_row)
     db.commit()
@@ -224,6 +242,11 @@ def update_me(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> UserProfile:
+    """Update editable profile fields for the authenticated user and persist to ``users``.
+
+    Normalizes allergens and resolves city centroid coordinates when ``city``
+    changes without explicit ``lat``/``lng``.
+    """
     if body.name is not None:
         user.name = body.name.strip()
     if body.address is not None:
@@ -253,6 +276,7 @@ def update_me(
 
 
 def _token_status(token_row: ApiToken) -> str:
+    """Derive human-readable MCP token state: ``revoked``, ``expired``, or ``active``."""
     if token_row.revoked_at is not None:
         return "revoked"
     exp = as_utc(token_row.expires_at)
@@ -267,6 +291,7 @@ def create_mcp_token(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CreateTokenResponse:
+    """Mint a 90-day opaque MCP bearer token; plaintext ``token`` is returned once only."""
     raw, token_row = issue_token(db, user.id, kind="mcp", name=body.name.strip())
     return CreateTokenResponse(
         id=token_row.id,
@@ -312,6 +337,7 @@ def delete_mcp_token(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, bool]:
+    """Soft-revoke a user-owned MCP token by stamping ``revoked_at`` (row stays for audit/UI)."""
     row = db.scalar(
         select(ApiToken).where(
             ApiToken.id == token_id,
@@ -333,6 +359,13 @@ def create_eval_token(
     request: Request,
     db: Session = Depends(get_db),
 ) -> EvalTokenResponse:
+    """Provision an isolated disposable user and return a 7-day Bearer token for ``/mcp`` testing.
+
+    Rate-limited per IP (60/min). Skips Argon2 hashing by leaving
+    ``password_hash=None`` so evaluation bursts stay fast on free-tier CPU.
+    State changes: inserts one ``users(is_eval=True)`` row and one
+    ``api_tokens(kind="eval")`` row.
+    """
     eval_token_rate_limiter.check(f"eval:{client_ip(request)}")
     city, lat, lng = commerce.resolve_city_coords(db, body.city)
     clean_allergens = normalize_allergens(body.allergens)
@@ -603,7 +636,12 @@ async def order_events(
     request: Request,
     user: User = Depends(get_current_user),
 ) -> StreamingResponse:
-    """SSE stream emitting live order status transitions until DELIVERED or CANCELLED."""
+    """Stream live simulated order status changes over SSE until ``DELIVERED`` or ``CANCELLED``.
+
+    Verifies order ownership *before* opening the SSE stream so foreign IDs
+    fail immediately with HTTP 404. Polls lazily via ``commerce.get_order`` at
+    ``ORDER_SSE_POLL_SECONDS`` (clamped to 0.05..5.0s) and stops on disconnect.
+    """
     # Verify ownership upfront before opening the stream
     with SessionLocal() as db:
         initial = commerce.get_order(db, user, order_id=order_id)
@@ -647,6 +685,11 @@ async def chat_turn(
     request: Request,
     user: User = Depends(get_current_user),
 ) -> StreamingResponse:
+    """Run one Genie AI turn and stream SSE events (text, tool traces, cart, preview, order).
+
+    Forwards the caller's raw Bearer token to ``agent.stream_agent_turn`` so
+    internal MCP calls run under the exact same authenticated user context.
+    """
     raw_token = extract_bearer(request.headers.get("authorization"))
     return StreamingResponse(
         agent.stream_agent_turn(
@@ -666,6 +709,7 @@ def get_chat_session(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ChatSessionOut:
+    """Load a persisted chat session owned by ``user`` (404 if missing or owned by another user)."""
     chat = db.get(ChatSession, session_id)
     if chat is None or chat.user_id != user.id:
         raise CommerceError("SESSION_NOT_FOUND", "Chat session not found.", status_code=404)

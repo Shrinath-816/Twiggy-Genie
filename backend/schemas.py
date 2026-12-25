@@ -22,6 +22,12 @@ VALID_VEG_TYPES: set[str] = {"veg", "egg", "nonveg"}
 
 
 class RestaurantSeed(BaseModel):
+    """Strict validation schema for entries in ``restaurants.json``.
+
+    ``extra="forbid"`` catches unexpected dataset changes immediately during
+    seeding instead of silently dropping fields.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(pattern=r"^R\d{3}$")
@@ -38,6 +44,11 @@ class RestaurantSeed(BaseModel):
 
 
 class DishSeed(BaseModel):
+    """Strict validation schema for entries in ``dishes.json``.
+
+    Allows ``spice_level`` from ``0`` to ``5`` to match the actual dataset.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(pattern=r"^D\d{4}$")
@@ -54,6 +65,11 @@ class DishSeed(BaseModel):
     @field_validator("allergens", mode="before")
     @classmethod
     def _clean_allergens(cls, value: object) -> list[str]:
+        """Accept either a list or semicolon-delimited string and normalize casing.
+
+        CSV-derived records sometimes encode allergens as ``"dairy;gluten"``;
+        normalizing here keeps downstream allergen checks uniform.
+        """
         if value is None:
             return []
         if isinstance(value, str):
@@ -75,6 +91,8 @@ class ErrorResponse(BaseModel):
 
 
 class SignupRequest(BaseModel):
+    """Input schema for ``POST /api/auth/signup``; normalizes and checks email."""
+
     email: str = Field(min_length=3, max_length=255)
     password: str = Field(min_length=6, max_length=200)
     name: str = Field(min_length=1, max_length=120)
@@ -106,6 +124,8 @@ class LoginRequest(BaseModel):
 
 
 class EvalTokenRequest(BaseModel):
+    """Payload accepted by ``POST /api/eval/token`` to provision a test user."""
+
     diet: DietType = "veg"
     allergens: list[str] = Field(default_factory=list)
     city: str = Field(min_length=1, max_length=80)
@@ -114,6 +134,8 @@ class EvalTokenRequest(BaseModel):
 
 
 class EvalTokenResponse(BaseModel):
+    """Response returned by ``POST /api/eval/token`` with the usable bearer token."""
+
     token: str
     user_id: str
     city: str
@@ -338,6 +360,12 @@ class GroupParticipantSubtotal(BaseModel):
 
 
 class GroupCartOut(BaseModel):
+    """Shared group cart response including participant-level subtotals.
+
+    ``is_owner`` tells the frontend whether the authenticated caller may
+    preview and place the final group order.
+    """
+
     share_code: str
     owner_name: str
     is_owner: bool = False
@@ -375,6 +403,12 @@ class PreviewItemOut(BaseModel):
 
 
 class OrderPreviewOut(BaseModel):
+    """Validated preview snapshot returned by ``preview_order`` (REST and MCP).
+
+    Clients must display ``total``, ``items``, and any high-value challenge
+    ``reasons`` to the user before passing ``confirmation_id`` to ``place_order``.
+    """
+
     confirmation_id: str
     cart_id: str
     cart_version: int
@@ -400,6 +434,8 @@ class PlaceOrderRequest(BaseModel):
 
 
 class OrderOut(BaseModel):
+    """Serialized order state with live simulated status and remaining ETA."""
+
     id: str
     restaurant_id: str
     restaurant_name: str

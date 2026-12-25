@@ -8,6 +8,7 @@ const THEME_KEY = "twiggy_theme";
 
 export type ThemeMode = "light" | "dark";
 
+/** Read the saved theme from localStorage, falling back to OS color-scheme preference. */
 function getInitialTheme(): ThemeMode {
   try {
     const saved = localStorage.getItem(THEME_KEY);
@@ -21,10 +22,15 @@ function getInitialTheme(): ThemeMode {
   return "light";
 }
 
+/** Toggle Tailwind's `.dark` class on `<html>` to switch all theme tokens globally. */
 function applyTheme(mode: ThemeMode): void {
   document.documentElement.classList.toggle("dark", mode === "dark");
 }
 
+/**
+ * React hook owning light/dark theme state, applying the class synchronously on
+ * first render (avoids flash of wrong theme) and persisting updates to localStorage.
+ */
 export function useTheme() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const initial = getInitialTheme();

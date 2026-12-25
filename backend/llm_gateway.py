@@ -85,10 +85,16 @@ class ProviderError(Exception):
 
 
 def _scrub_secrets(text: str) -> str:
+    """Redact API keys and bearer tokens before errors are logged or returned.
+
+    Truncates output to 240 characters so provider error blobs never flood logs
+    or accidentally leak full request payloads.
+    """
     return _SECRET_SCRUB_RE.sub("[REDACTED]", text)[:240]
 
 
 def _get_timeout_seconds() -> float:
+    """Read ``LLM_TIMEOUT_SECONDS`` (default 30s) used per provider attempt."""
     raw = os.environ.get("LLM_TIMEOUT_SECONDS", "").strip()
     if not raw:
         return DEFAULT_TIMEOUT_SECONDS
@@ -120,6 +126,13 @@ class AsyncRPMLimiter:
             return 15
 
     async def acquire(self) -> None:
+        """Wait asynchronously until one request slot opens in the 60s window.
+
+        State change:
+            Removes expired timestamps from ``self._hits`` and records the new
+            call's monotonic timestamp before returning. Keeps Gemini free-tier
+            traffic under ``LLM_RPM`` (default 15 requests/minute).
+        """
         limit = self.rpm
         while True:
             wait_sec = 0.0
@@ -142,6 +155,7 @@ llm_rpm_limiter = AsyncRPMLimiter()
 
 
 def _status_code_from_exc(exc: Exception) -> int | None:
+    """Extract an HTTP status code from heterogeneous SDK exceptions if present."""
     for attr in ("status_code", "code"):
         val = getattr(exc, attr, None)
         if isinstance(val, int) and 100 <= val <= 599:
@@ -155,7 +169,16 @@ def _status_code_from_exc(exc: Exception) -> int | None:
 
 
 def classify_provider_error(exc: Exception, provider: str) -> ProviderError:
-    """Map provider-specific exceptions into a normalized ProviderError with fallback decision."""
+    """Normalize a provider exception and decide whether the gateway should fall back.
+
+    Decision rules:
+        - ``retryable=False``: application validation errors (``LLMClientError``,
+          ``ValueError``, ``TypeError``) and HTTP 400/422. Switching providers
+          would not fix a malformed request.
+        - ``retryable=True``: timeouts, auth/config errors (401/403 — skip to
+          next provider without retrying the same bad key), quota/429, 5xx,
+          network errors, and unknown provider faults.
+    """
     if isinstance(exc, ProviderError):
         return exc
 
@@ -269,12 +292,14 @@ def classify_provider_error(exc: Exception, provider: str) -> ProviderError:
 
 
 def _clean_json_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip ``$schema`` and ``title`` keys that some LLM tool parsers reject."""
     if not isinstance(schema, dict):
         return {"type": "object", "properties": {}}
     return {k: v for k, v in schema.items() if k not in ("$schema", "title")}
 
 
 def _tool_decls_to_openai_tools(tool_declarations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Wrap Gemini-style function declarations into OpenAI Chat Completions tool objects."""
     tools: list[dict[str, Any]] = []
     for decl in tool_declarations:
         tools.append(
@@ -294,7 +319,15 @@ def _gemini_history_to_openai_messages(
     contents: list[dict[str, Any]],
     system_instruction: str,
 ) -> list[dict[str, Any]]:
-    """Convert canonical Gemini-style history into OpenAI-compatible Chat Completions messages."""
+    """Translate canonical Gemini-style history into OpenAI/Grok Chat messages.
+
+    Why this exists:
+        ``chat_sessions.messages`` stores turns in Gemini's ``{role, parts}``
+        format. When Gemini fails mid-conversation, this converter lets OpenAI
+        or Grok pick up the exact same conversation seamlessly—pairing each
+        ``function_call`` with a synthetic ``call_N`` ID matched to its
+        following ``function_response`` (and dropping Gemini-only ``thought`` parts).
+    """
     messages: list[dict[str, Any]] = []
     if system_instruction:
         messages.append({"role": "system", "content": system_instruction})
@@ -372,6 +405,7 @@ def _gemini_history_to_openai_messages(
 
 
 def _build_canonical_model_content(text: str, tool_calls: list[ToolCallSpec]) -> dict[str, Any] | None:
+    """Convert an OpenAI/Grok reply back into canonical Gemini ``{role: 'model', parts}`` form."""
     parts: list[dict[str, Any]] = []
     if text:
         parts.append({"text": text})
@@ -425,6 +459,12 @@ class GeminiProvider(LLMProvider):
         tool_declarations: list[dict[str, Any]],
         timeout_seconds: float,
     ) -> LLMResponse:
+        """Stream one Gemini generation request and normalize text/tool calls/tokens.
+
+        Uses lazy SDK imports so missing optional packages or cold startups stay
+        fast, enforces ``llm_rpm_limiter`` pacing, preserves raw parts (including
+        thought signatures), and wraps any error through ``classify_provider_error``.
+        """
         api_key = os.environ.get(self.env_key, "").strip()
         if not api_key:
             raise ProviderError(
@@ -531,6 +571,12 @@ class _OpenAICompatibleProvider(LLMProvider):
         tool_declarations: list[dict[str, Any]],
         timeout_seconds: float,
     ) -> LLMResponse:
+        """Stream one OpenAI-compatible Chat Completions request (OpenAI or xAI Grok).
+
+        Sets ``max_retries=0`` so the gateway—not the SDK—owns retry and fallback
+        order. Reassembles streamed tool-call argument chunks by index and
+        normalizes the reply back into canonical Gemini-dict format.
+        """
         api_key = os.environ.get(self.env_key, "").strip()
         if not api_key:
             raise ProviderError(
@@ -690,6 +736,22 @@ class LLMFallbackGateway:
         system_instruction: str,
         tool_declarations: list[dict[str, Any]],
     ) -> LLMResponse:
+        """Attempt configured providers sequentially in priority order: Gemini -> OpenAI -> Grok.
+
+        Execution flow:
+            1. Validate input structure (non-retryable ``LLMClientError`` if bad).
+            2. Skip any provider whose API key env var is empty.
+            3. Attempt each configured provider at most once with ``timeout``.
+            4. Abort immediately on non-retryable client errors; continue to
+               the next provider on retryable failures (quota, 429, 5xx, timeout,
+               network, or auth/config errors).
+            5. Return the first successful normalized ``LLMResponse`` with
+               ``provider``, ``model``, ``latency_ms``, and ``fallback_attempts``
+               populated—or raise ``LLMQuotaError`` / ``LLMUnavailableError``.
+
+        Logging invariant:
+            Never logs API keys, authorization headers, user prompts, or chat history.
+        """
         if not isinstance(contents, list) or not isinstance(tool_declarations, list):
             raise LLMClientError("Invalid LLM request structure: contents and tools must be lists.")
 

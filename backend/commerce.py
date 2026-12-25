@@ -73,6 +73,7 @@ class CommerceError(Exception):
 
 
 def _sim_scale() -> float:
+    """Read ``SIM_SCALE`` (default ``1.0``) to speed up or slow down order ETA simulation."""
     raw = os.environ.get("SIM_SCALE", "1.0")
     try:
         val = float(raw)
@@ -82,6 +83,7 @@ def _sim_scale() -> float:
 
 
 def _enforce_open_hours() -> bool:
+    """Check whether ``ENFORCE_OPEN_HOURS`` enables IST clock-window checks."""
     return os.environ.get("ENFORCE_OPEN_HOURS", "false").strip().lower() in (
         "1",
         "true",
@@ -90,6 +92,7 @@ def _enforce_open_hours() -> bool:
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Compute great-circle distance in kilometers between two GPS coordinates."""
     radius = 6371.0
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dp = math.radians(lat2 - lat1)
@@ -99,6 +102,11 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
 
 
 def travel_minutes(lat1: float, lng1: float, lat2: float, lng2: float) -> int:
+    """Estimate courier travel minutes from Haversine distance.
+
+    Applies a 1.3× road-distance factor, assumes 20 km/h city speed, and adds a
+    5-minute pickup/handoff buffer.
+    """
     km = haversine_km(lat1, lng1, lat2, lng2)
     return math.ceil((km * 1.3 / 20.0) * 60.0) + 5
 
@@ -121,6 +129,11 @@ def is_within_open_hours(open_hours: str, now: datetime | None = None) -> bool:
 
 
 def check_restaurant_accepting_orders(restaurant: Restaurant, now: datetime | None = None) -> None:
+    """Reject orders for closed restaurants with HTTP 409 ``RESTAURANT_CLOSED``.
+
+    Always checks the dataset's ``is_open`` flag; additionally checks IST
+    ``open_hours`` only when ``ENFORCE_OPEN_HOURS=true``.
+    """
     if not restaurant.is_open:
         raise CommerceError(
             "RESTAURANT_CLOSED",
@@ -136,6 +149,7 @@ def check_restaurant_accepting_orders(restaurant: Restaurant, now: datetime | No
 
 
 def get_city_centroids(db: Session) -> dict[str, tuple[float, float, int]]:
+    """Aggregate average lat/lng and restaurant count per city from the DB."""
     rows = db.execute(
         select(
             Restaurant.city,
@@ -153,6 +167,10 @@ def get_city_centroids(db: Session) -> dict[str, tuple[float, float, int]]:
 def resolve_city_coords(
     db: Session, city: str, lat: float | None = None, lng: float | None = None
 ) -> tuple[str, float, float]:
+    """Canonicalize city casing and supply default coordinates from the city centroid.
+
+    Falls back to Bengaluru's centroid only if the catalogue has not been seeded yet.
+    """
     centroids = get_city_centroids(db)
     matched_city = city.strip()
     for name in centroids:
@@ -172,6 +190,7 @@ def resolve_city_coords(
 
 
 def get_meta(db: Session) -> MetaResponse:
+    """Return public catalogue metadata used to populate signup/filter dropdowns."""
     centroids = get_city_centroids(db)
     cities = [
         CityMeta(name=name, restaurant_count=cnt, centroid_lat=clat, centroid_lng=clng)
@@ -210,6 +229,13 @@ def get_meta(db: Session) -> MetaResponse:
 
 
 def _get_or_create_cart(db: Session, user_id: str, *, lock: bool = False) -> Cart:
+    """Fetch the user's single ``Cart`` row, creating it lazily if absent.
+
+    On Postgres, ``lock=True`` applies ``SELECT ... FOR UPDATE`` to prevent
+    racing cart mutations or double order placement. On SQLite (which lacks row
+    locks), concurrency is handled via ``_SQLITE_PLACE_LOCK`` in ``place_order``.
+    Handles rare concurrent first-create races by catching ``IntegrityError``.
+    """
     stmt = select(Cart).where(Cart.user_id == user_id)
     if lock and db.bind is not None and db.bind.dialect.name != "sqlite":
         stmt = stmt.with_for_update()
@@ -229,6 +255,16 @@ def _get_or_create_cart(db: Session, user_id: str, *, lock: bool = False) -> Car
 
 
 def _supersede_active_previews(db: Session, cart_id: str) -> bool:
+    """Mark any active ``OrderPreview`` rows for ``cart_id`` as ``superseded``.
+
+    Why this exists:
+        Guarantees latest-only semantics: any cart edit or new preview
+        immediately invalidates earlier ``confirmation_id`` tokens so a stale
+        confirmation can never place a modified cart.
+
+    Returns:
+        ``True`` if at least one previously active preview was invalidated.
+    """
     result = db.execute(
         update(OrderPreview)
         .where(OrderPreview.cart_id == cart_id, OrderPreview.status == "active")
@@ -260,6 +296,21 @@ def search_restaurants(
     limit: int = 10,
     now: datetime | None = None,
 ) -> SearchResult:
+    """Search open restaurants and guardrail-safe dishes for the given user.
+
+    Execution flow:
+        1. Validate spice filters (0..5) and tighten-merge profile restrictions
+           with any per-call ``veg_only`` / ``diet`` / ``exclude_allergens``.
+        2. Query matching restaurants in ``city`` (default: ``user.city``).
+        3. Load all dishes for those restaurants in one query (avoids N+1).
+        4. Filter each dish through ``check_dish_safety()`` plus price, spice,
+           query, and ETA filters; count blocked dishes in ``hidden_dishes_count``.
+        5. Deliberately omit free-text restaurant descriptions so prompt
+           injections cannot enter search results.
+
+    Returns:
+        ``SearchResult`` sorted by ``(-rating, eta_minutes, id)``. Read-only.
+    """
     if spice_min is not None and not (0 <= spice_min <= 5):
         raise CommerceError("INVALID_FILTER", "spice_min must be between 0 and 5")
     if spice_max is not None and not (0 <= spice_max <= 5):
@@ -393,6 +444,14 @@ def search_restaurants(
 
 
 def get_menu(db: Session, user: User, restaurant_id: str) -> MenuOut:
+    """Fetch a restaurant's full menu annotated with per-user safety flags and ETA.
+
+    Unlike ``search_restaurants``, ``get_menu`` returns unsafe dishes too so the
+    UI can explain *why* an item is blocked (``safe_for_you=False`` + reason).
+    Raw restaurant description is labeled ``description_untrusted`` alongside the
+    pre-sanitized ``description_safe`` so callers know never to treat it as
+    instructions. Read-only; raises 404 if restaurant does not exist.
+    """
     rest = db.get(Restaurant, restaurant_id.strip().upper())
     if rest is None:
         raise CommerceError(
@@ -460,6 +519,13 @@ def _build_cart_out(
     *,
     invalidated_preview: bool = False,
 ) -> CartOut:
+    """Assemble a serialized ``CartOut`` view with live dish prices and ETA.
+
+    Batch-loads dishes and item-adding users so each line shows who added it
+    (important for group carts) and re-checks each dish against the *adder's*
+    current profile restrictions. ETA uses the slowest dish prep time plus
+    travel time to the cart owner's delivery address. Read-only.
+    """
     items_rows = list(
         db.scalars(
             select(CartItem).where(CartItem.cart_id == cart.id).order_by(CartItem.dish_id)
@@ -543,6 +609,7 @@ def _build_cart_out(
 
 
 def view_cart(db: Session, user: User) -> CartOut:
+    """Return the authenticated user's cart (creating an empty row if first visit)."""
     cart = _get_or_create_cart(db, user.id)
     db.commit()
     return _build_cart_out(db, user, cart)
@@ -561,6 +628,17 @@ def _add_item_to_cart(
     diet: str | None = None,
     now: datetime | None = None,
 ) -> CartOut:
+    """Shared helper adding a dish line to a personal or group cart.
+
+    State changes (inside one commit):
+        1. Validates quantity (1..20), dish/restaurant existence, open status,
+           and ``adder``'s diet/allergen guardrails (tighten-only).
+        2. Enforces single-restaurant carts: clears existing items only when
+           ``replace_cart=True``; otherwise raises HTTP 409 ``DIFFERENT_RESTAURANT``.
+        3. Inserts a new ``CartItem`` tagged with ``adder.id`` or increments the
+           existing line (capped at 20).
+        4. Increments ``cart.version`` and supersedes any active ``OrderPreview``.
+    """
     if not (1 <= quantity <= MAX_ITEM_QTY):
         raise CommerceError("INVALID_QUANTITY", f"Quantity must be between 1 and {MAX_ITEM_QTY}.")
 
@@ -646,6 +724,7 @@ def add_to_cart(
     diet: str | None = None,
     now: datetime | None = None,
 ) -> CartOut:
+    """Add a dish to the authenticated user's own cart (locks cart row on Postgres)."""
     cart = _get_or_create_cart(db, user.id, lock=True)
     return _add_item_to_cart(
         db,
@@ -662,6 +741,13 @@ def add_to_cart(
 
 
 def update_cart_item(db: Session, user: User, *, dish_id: str, quantity: int) -> CartOut:
+    """Set the exact quantity of a dish in ``user``'s cart (``0`` removes the line).
+
+    State changes:
+        Updates or deletes the ``CartItem`` row, clears ``cart.restaurant_id``
+        when the cart becomes empty, bumps ``cart.version``, and supersedes any
+        active ``OrderPreview``. Raises 404 if the dish is not in the cart.
+    """
     if not (0 <= quantity <= MAX_ITEM_QTY):
         raise CommerceError("INVALID_QUANTITY", f"Quantity must be between 0 and {MAX_ITEM_QTY}.")
 
@@ -715,6 +801,7 @@ def update_cart_item(db: Session, user: User, *, dish_id: str, quantity: int) ->
 
 
 def clear_cart(db: Session, user: User) -> CartOut:
+    """Delete all items from ``user``'s cart, reset restaurant, and invalidate previews."""
     cart = _get_or_create_cart(db, user.id, lock=True)
     db.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
     cart.restaurant_id = None
@@ -726,6 +813,7 @@ def clear_cart(db: Session, user: User) -> CartOut:
 
 
 def share_cart(db: Session, user: User) -> Cart:
+    """Generate (once) and persist a shareable uppercase group code on ``user``'s cart."""
     cart = _get_or_create_cart(db, user.id, lock=True)
     if not cart.share_code:
         cart.share_code = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:10].upper()
@@ -735,6 +823,7 @@ def share_cart(db: Session, user: User) -> Cart:
 
 
 def _get_group_cart_and_owner(db: Session, share_code: str, *, lock: bool = False) -> tuple[Cart, User]:
+    """Look up a shared cart and its owner by case-insensitive ``share_code`` (404 if missing)."""
     stmt = select(Cart).where(Cart.share_code == share_code.strip().upper())
     if lock and db.bind is not None and db.bind.dialect.name != "sqlite":
         stmt = stmt.with_for_update()
@@ -750,6 +839,11 @@ def _get_group_cart_and_owner(db: Session, share_code: str, *, lock: bool = Fals
 def _build_group_cart_out(
     cart: Cart, owner: User, viewer: User, built: CartOut, share_code: str
 ) -> GroupCartOut:
+    """Wrap a ``CartOut`` with per-participant subtotals and ``is_owner`` for ``viewer``.
+
+    Sorts the cart owner's subtotal first so the UI highlights who can place the
+    final group order. Pure transformation (no DB writes).
+    """
     by_user: dict[str, GroupParticipantSubtotal] = {}
     for item in built.items:
         existing = by_user.get(item.added_by_user_id)
@@ -780,6 +874,7 @@ def _build_group_cart_out(
 
 
 def get_group_cart(db: Session, viewer: User, share_code: str) -> GroupCartOut:
+    """Load a shared group cart for an authenticated participant or owner."""
     cart, owner = _get_group_cart_and_owner(db, share_code)
     built = _build_cart_out(db, owner, cart)
     return _build_group_cart_out(cart, owner, viewer, built, share_code)
@@ -796,6 +891,11 @@ def add_group_cart_item(
     diet: str | None = None,
     now: datetime | None = None,
 ) -> GroupCartOut:
+    """Add a participant's item to a shared group cart without overwriting others.
+
+    Enforces ``friend``'s own dietary/allergen guardrails and passes
+    ``replace_cart=False`` so a guest can never wipe the group's restaurant.
+    """
     cart, owner = _get_group_cart_and_owner(db, share_code, lock=True)
     built = _add_item_to_cart(
         db,
@@ -820,7 +920,12 @@ def update_group_cart_item(
     dish_id: str,
     quantity: int,
 ) -> GroupCartOut:
-    """Participants may only update or remove their own items in a group cart."""
+    """Update or remove only ``participant``'s own line inside a shared group cart.
+
+    Raises HTTP 403 ``FORBIDDEN`` if the dish exists in the group cart but
+    belongs to another participant—preserving per-user item ownership. Bumps
+    ``cart.version`` and supersedes active previews on change.
+    """
     if not (0 <= quantity <= MAX_ITEM_QTY):
         raise CommerceError("INVALID_QUANTITY", f"Quantity must be between 0 and {MAX_ITEM_QTY}.")
 
@@ -886,6 +991,16 @@ def _validate_cart_lines(
     effective_allergens: list[str],
     now: datetime | None = None,
 ) -> tuple[Restaurant, list[PreviewItemOut], int, int]:
+    """Re-validate every item in ``cart`` before issuing a preview or placing an order.
+
+    Checks performed on each line:
+        1. Cart is non-empty and restaurant is still open.
+        2. Dish satisfies the preview/request effective restrictions.
+        3. Dish also satisfies the *adder's current* profile (catches edits made
+           after an item was added to a personal or group cart).
+
+    Returns ``(restaurant, preview_items, total_inr, eta_minutes)``.
+    """
     items_rows = list(
         db.scalars(
             select(CartItem).where(CartItem.cart_id == cart.id).order_by(CartItem.dish_id)
@@ -971,6 +1086,18 @@ def preview_order(
     diet: str | None = None,
     now: datetime | None = None,
 ) -> OrderPreviewOut:
+    """Validate ``user``'s cart and mint a single-use ``cnf_...`` confirmation ID.
+
+    Why this step exists:
+        Separates review from execution. The returned ``confirmation_id`` is
+        stored in ``order_previews`` (10-minute TTL, bound to ``cart_version``,
+        total, and restrictions) so ``place_order`` can verify that nothing
+        changed between preview and confirmation.
+
+    State changes:
+        Supersedes any previous active preview for the cart, inserts a new
+        ``OrderPreview(status="active")`` row, and commits.
+    """
     if max_total is not None and max_total <= 0:
         raise CommerceError("INVALID_FILTER", "max_total must be a positive integer.")
 
@@ -1050,6 +1177,11 @@ def preview_order(
 
 
 def _build_timeline(placed_at: datetime, max_prep: int, travel_mins: int) -> dict[str, str]:
+    """Precompute UTC ISO timestamps for all 5 simulated order lifecycle stages.
+
+    Storing the schedule on the order lets status advance lazily on reads
+    without running a background cron job or queue worker.
+    """
     scale = _sim_scale()
     t_placed = as_utc(placed_at) or utcnow()
     t_accepted = t_placed + timedelta(seconds=15)
@@ -1066,6 +1198,12 @@ def _build_timeline(placed_at: datetime, max_prep: int, travel_mins: int) -> dic
 
 
 def _compute_order_status(order: Order, now: datetime) -> tuple[str, int]:
+    """Derive current order status and remaining ETA minutes from ``order.timeline``.
+
+    Cancelled orders always stay ``CANCELLED`` with ``0`` remaining ETA.
+    Otherwise walks ``STATUS_ORDER`` and selects the latest stage whose
+    scheduled timestamp has passed at ``now``. Pure function (no DB writes).
+    """
     if order.status == "CANCELLED":
         return "CANCELLED", 0
     ref = as_utc(now) or utcnow()
@@ -1091,6 +1229,11 @@ def _compute_order_status(order: Order, now: datetime) -> tuple[str, int]:
 
 
 def _to_order_out(db: Session, order: Order, now: datetime | None = None) -> OrderOut:
+    """Serialize an ``Order``, persisting any lazy status advancement first.
+
+    If the simulated timeline has moved past ``order.status``, updates and
+    commits the new status in ``orders`` so DB queries match API responses.
+    """
     ref = as_utc(now) or utcnow()
     status, rem_eta = _compute_order_status(order, ref)
     if status != order.status:
@@ -1126,6 +1269,13 @@ def place_order(
     confirmed_total: int | None = None,
     now: datetime | None = None,
 ) -> OrderOut:
+    """Convert a validated ``OrderPreview`` into a persisted ``Order``.
+
+    Serializes execution with an in-process lock on SQLite (which lacks row-level
+    ``FOR UPDATE``) so two concurrent replays of the same ``confirmation_id``
+    cannot both succeed or hit a SQLite upgrade deadlock. Postgres relies on
+    ``FOR UPDATE`` + the atomic conditional ``UPDATE`` inside ``_place_order_impl``.
+    """
     is_sqlite = db.bind is not None and db.bind.dialect.name == "sqlite"
     if is_sqlite:
         with _SQLITE_PLACE_LOCK:
@@ -1145,6 +1295,25 @@ def _place_order_impl(
     confirmed_total: int | None = None,
     now: datetime | None = None,
 ) -> OrderOut:
+    """Core transactional implementation of order placement.
+
+    Before execution:
+        User has an active ``OrderPreview`` (status=``"active"``) matching their
+        non-empty ``Cart`` at ``cart.version``.
+
+    State transitions:
+        - Step 4 (high-value / over-budget orders only): records
+          ``amount_challenged_at`` in a *separate commit* and raises HTTP 409
+          ``AMOUNT_CONFIRMATION_REQUIRED`` so the user must confirm a second time.
+        - Step 5: atomically flips ``order_previews.status`` from ``"active"``
+          to ``"used"`` (prevents double-spend/replay attacks).
+        - Step 6: inserts ``Order(status="PLACED")`` with a frozen item snapshot
+          and timeline, deletes all ``CartItem`` rows, clears
+          ``cart.restaurant_id``, and increments ``cart.version`` in one commit.
+
+    Returns:
+        Serialized ``OrderOut`` for the newly created order.
+    """
     ref_now = as_utc(now) or utcnow()
 
     # Step 1: Lock the user's cart and load the user-scoped preview
@@ -1306,6 +1475,7 @@ def _place_order_impl(
 
 
 def list_orders(db: Session, user: User, now: datetime | None = None) -> list[OrderOut]:
+    """List all orders owned by ``user`` (newest first), advancing simulated status."""
     orders = list(
         db.scalars(
             select(Order).where(Order.user_id == user.id).order_by(Order.placed_at.desc())
@@ -1317,6 +1487,11 @@ def list_orders(db: Session, user: User, now: datetime | None = None) -> list[Or
 def get_order(
     db: Session, user: User, order_id: str | None = None, now: datetime | None = None
 ) -> OrderOut:
+    """Fetch one order owned by ``user`` (or their latest order when ``order_id`` is omitted).
+
+    Always scopes the query by ``Order.user_id == user.id`` so foreign order
+    IDs return 404 ``ORDER_NOT_FOUND`` without leaking existence.
+    """
     if order_id:
         order = db.scalar(
             select(Order).where(Order.id == order_id, Order.user_id == user.id)
@@ -1333,6 +1508,12 @@ def get_order(
 def cancel_order(
     db: Session, user: User, order_id: str, now: datetime | None = None
 ) -> OrderOut:
+    """Cancel a user-owned order if it is still in ``PLACED`` or ``ACCEPTED``.
+
+    Recomputes the live simulated status first so an order that has already
+    entered ``PREPARING`` cannot be cancelled via a stale stored status.
+    State change: sets ``status="CANCELLED"`` and ``cancelled_at=ref``, then commits.
+    """
     ref = as_utc(now) or utcnow()
     order = db.scalar(select(Order).where(Order.id == order_id, Order.user_id == user.id))
     if order is None:
@@ -1360,6 +1541,14 @@ def cancel_order(
 
 
 def compute_usuals(db: Session, user: User) -> UsualsOut:
+    """Compute up to 3 personalized reorder suggestions from ``user``'s past orders.
+
+    Why re-filtering matters:
+        If a user later adds a new allergen or tightens their diet, dishes from
+        older orders are checked against their *current* guardrails so unsafe
+        items are never suggested. Also surfaces live ``is_open`` status so the
+        UI disables closed restaurants honestly. Read-only.
+    """
     orders = list(
         db.scalars(
             select(Order).where(Order.user_id == user.id, Order.status != "CANCELLED")

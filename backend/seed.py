@@ -26,6 +26,14 @@ logger = logging.getLogger("twiggy.seed")
 
 
 def _load_json_list(path: Path) -> list[dict[str, Any]]:
+    """Read a UTF-8 JSON file and verify its top-level value is an array.
+
+    Parameters:
+        path: Path to ``restaurants.json`` or ``dishes.json``.
+
+    Returns:
+        List of raw record dictionaries ready for Pydantic validation.
+    """
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, list):
         raise ValueError(f"Expected JSON array in {path}")
@@ -39,10 +47,34 @@ def seed_database(
     only_if_empty: bool = False,
     reset: bool = False,
 ) -> dict[str, Any]:
-    """Validate and idempotently upsert restaurants and dishes from dataset JSON files."""
+    """Validate and idempotently load restaurants and dishes into the database.
+
+    Why this exists:
+        Reads directly from the unmodified ``twiggy_genie_dataset/`` folder,
+        validates every record against ``RestaurantSeed`` / ``DishSeed``, runs
+        prompt-injection sanitization on restaurant descriptions, and upserts
+        rows so repeated runs never create duplicates.
+
+    Parameters:
+        db: Open SQLAlchemy session.
+        dataset_dir: Optional directory override; defaults to ``get_dataset_dir()``.
+        only_if_empty: When True (used on app startup), skips work if
+            ``restaurants`` already has rows.
+        reset: When True, deletes existing dishes and restaurants before loading.
+            Refused when ``APP_ENV=production`` to prevent accidental wipes.
+
+    Returns:
+        Summary dictionary describing whether data was loaded, row counts, and
+        which restaurant IDs triggered the prompt-injection sanitizer.
+
+    Side effects:
+        Inserts or updates ``restaurants`` and ``dishes`` rows and commits the
+        transaction (or deletes them first when ``reset=True``).
+    """
     if reset:
         if get_app_env() == "production":
             raise RuntimeError("Refusing to run seed --reset when APP_ENV=production")
+        # Delete dishes before restaurants to satisfy the foreign-key constraint.
         db.execute(delete(Dish))
         db.execute(delete(Restaurant))
         db.commit()
@@ -90,6 +122,7 @@ def seed_database(
     ]
     validated_dishes: list[DishSeed] = [DishSeed.model_validate(item) for item in raw_dishes]
 
+    # Fail fast before writing anything if a dish references a missing restaurant.
     rest_ids = {r.id for r in validated_restaurants}
     orphan_ids = [d.id for d in validated_dishes if d.restaurant_id not in rest_ids]
     if orphan_ids:
@@ -97,6 +130,7 @@ def seed_database(
 
     flagged_restaurants: list[str] = []
     for r in validated_restaurants:
+        # Precompute sanitized text + flag once at seed time so reads stay fast.
         safe_desc, is_flagged = sanitize_description(r.description)
         if is_flagged:
             flagged_restaurants.append(r.id)
@@ -133,6 +167,7 @@ def seed_database(
             existing.is_open = r.is_open
             existing.price_band = r.price_band
 
+    # Flush parent restaurant rows so dish foreign keys validate inside the same transaction.
     db.flush()
 
     for d in validated_dishes:
@@ -186,6 +221,11 @@ def seed_database(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for ``python -m backend.seed``.
+
+    Initializes missing tables, runs ``seed_database()``, logs the summary, and
+    returns exit code ``0``.
+    """
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="Seed Twiggy Genie database from dataset JSON.")
     parser.add_argument(

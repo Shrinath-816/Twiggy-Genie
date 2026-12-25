@@ -15,6 +15,10 @@ const DIETS: { value: DietType; label: string }[] = [
   { value: "nonveg", label: "Non-veg" },
 ];
 
+/**
+ * Combined login and registration form. Stores the returned session token via
+ * `setToken()` and passes the loaded `UserProfile` up to `App`.
+ */
 export function AuthScreen({
   meta,
   theme,
@@ -46,6 +50,7 @@ export function AuthScreen({
     );
   };
 
+  // Submit either login or signup; backend handles Argon2 hashing and token issuance.
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);

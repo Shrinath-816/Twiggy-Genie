@@ -153,6 +153,8 @@ _INJECTION_PATTERNS = (
 
 @dataclass(frozen=True)
 class ExtractedConstraints:
+    """Immutable dietary, allergen, budget, and spice hints parsed from user text."""
+
     diet: str | None = None
     allergens: list[str] = field(default_factory=list)
     max_total: int | None = None
@@ -161,7 +163,13 @@ class ExtractedConstraints:
 
 
 def normalize_allergens(items: Iterable[str] | None) -> list[str]:
-    """Expand synonyms (English/Hinglish) and return sorted unique canonical allergens."""
+    """Expand English/Hinglish allergen synonyms into sorted canonical tokens.
+
+    Why this exists:
+        Users may say ``"moongfali"``, ``"peanuts"``, or ``"badam"`` while the
+        dataset stores canonical names like ``"peanut"`` and ``"tree_nut"``.
+        Normalizing both sides prevents missed allergen matches.
+    """
     if not items:
         return []
     result: set[str] = set()
@@ -182,7 +190,11 @@ def normalize_allergens(items: Iterable[str] | None) -> list[str]:
 
 
 def stricter_diet(first: str, second: str | None) -> str:
-    """Return the stricter of two diets (jain > veg > eggetarian > nonveg)."""
+    """Return whichever of two diets is stricter (``jain > veg > eggetarian > nonveg``).
+
+    Used to enforce the tighten-only rule: a single chat message or LLM tool
+    call can restrict a user's diet further, never relax their saved profile.
+    """
     a = (first or "nonveg").strip().lower()
     if a not in DIET_RANK:
         raise ValueError(f"Unknown diet: {first}")
@@ -200,7 +212,11 @@ def merge_restrictions(
     request_diet: str | None = None,
     request_allergens: Iterable[str] | None = None,
 ) -> tuple[str, list[str]]:
-    """Tighten-only restriction merge: request can only make diet/allergens stricter."""
+    """Combine saved profile restrictions with per-request restrictions (tighten-only).
+
+    Returns ``(effective_diet, effective_avoid_allergens)`` where the diet is
+    the stricter of the two and allergens are the normalized union. Pure function.
+    """
     eff_diet = stricter_diet(profile_diet, request_diet)
     eff_allergens = sorted(
         set(normalize_allergens(profile_allergens)) | set(normalize_allergens(request_allergens))
@@ -209,7 +225,12 @@ def merge_restrictions(
 
 
 def check_diet(veg_type: str, jain_friendly: bool, diet: str) -> tuple[bool, str | None]:
-    """Check dish compatibility with a user diet."""
+    """Check whether one dish satisfies a user's effective diet rule.
+
+    Returns ``(True, None)`` when allowed, or ``(False, human_reason)`` when
+    blocked. Note that Jain requires *both* ``veg_type == "veg"`` and
+    ``jain_friendly == True``.
+    """
     v = (veg_type or "").strip().lower()
     d = (diet or "nonveg").strip().lower()
     if d == "nonveg":
@@ -234,7 +255,11 @@ def check_diet(veg_type: str, jain_friendly: bool, diet: str) -> tuple[bool, str
 def check_allergens(
     dish_allergens: Iterable[str] | None, avoid_allergens: Iterable[str] | None
 ) -> tuple[bool, list[str]]:
-    """Return (is_safe, conflicting_allergens)."""
+    """Intersect normalized dish allergens against excluded allergens.
+
+    Returns ``(is_safe, conflicting_allergens)`` where ``is_safe`` is True only
+    when there is zero overlap.
+    """
     dish_set = set(normalize_allergens(dish_allergens))
     avoid_set = set(normalize_allergens(avoid_allergens))
     conflicts = sorted(dish_set & avoid_set)
@@ -248,7 +273,11 @@ def check_dish_safety(
     diet: str,
     avoid_allergens: Iterable[str] | None,
 ) -> tuple[bool, str | None]:
-    """Combined diet + allergen guardrail check. Returns (safe, unsafe_reason)."""
+    """Run both diet and allergen guardrails for a dish.
+
+    Returns ``(True, None)`` when safe, or ``(False, reason)`` citing the first
+    violated rule. Shared by search filtering, menus, carts, previews, and usuals.
+    """
     diet_ok, diet_reason = check_diet(dish_veg_type, dish_jain_friendly, diet)
     if not diet_ok:
         return False, diet_reason
@@ -261,7 +290,12 @@ def check_dish_safety(
 def check_amount_confirmation(
     total: int, default_budget: int | None = None
 ) -> tuple[bool, int | None, list[str]]:
-    """Determine if an order total requires a second explicit confirmation."""
+    """Check whether an order total triggers the extra reconfirmation challenge.
+
+    Triggers when ``total`` exceeds either the global safety threshold (₹2,000)
+    or the user's saved ``default_budget``. Returns
+    ``(needs_confirmation, lowest_exceeded_threshold, human_reasons)``.
+    """
     reasons: list[str] = []
     thresholds: list[int] = []
     if total > HIGH_VALUE_THRESHOLD:
@@ -280,6 +314,10 @@ def check_amount_confirmation(
 
 
 def check_max_total(total: int, max_total: int | None) -> tuple[bool, str | None]:
+    """Verify an order total does not exceed an explicit per-request ``max_total``.
+
+    Returns ``(True, None)`` if unset or within budget, else ``(False, reason)``.
+    """
     if max_total is None:
         return True, None
     if total > max_total:
@@ -288,12 +326,18 @@ def check_max_total(total: int, max_total: int | None) -> tuple[bool, str | None
 
 
 def extract_constraints(text: str) -> ExtractedConstraints:
-    """Extract diet, allergen exclusions, max_total, and spice hints (English + Hinglish)."""
+    """Deterministically extract diet, allergen, budget, and spice hints from chat text.
+
+    Why we do this in code (not just in the LLM):
+        If a user writes ``"no peanuts under 500"`` or ``"bina pyaaz"``, backend
+        code enforces those restrictions immediately—even if the LLM forgets to
+        pass them as tool arguments. Supports English and Hinglish phrasing.
+    """
     if not text or not text.strip():
         return ExtractedConstraints()
     low = text.lower()
 
-    # Diet detection (strictest explicit mention wins; check non-veg before veg)
+    # Diet detection (strictest explicit mention wins; exclude 'non-veg' from matching 'veg')
     diet: str | None = None
     if re.search(r"\b(?:jain|no\s+onion|without\s+onion|bina\s+pyaa?z|bina\s+lahsun)\b", low):
         diet = "jain"
@@ -306,7 +350,7 @@ def extract_constraints(text: str) -> ExtractedConstraints:
     elif re.search(r"\bnon[\s\-]?veg(?:etarian)?\b", low):
         diet = "nonveg"
 
-    # Allergen detection
+    # Allergen detection across English/Hinglish negation patterns
     allergens: set[str] = set()
     for pat in _NEG_ALLERGEN_PATTERNS:
         for match in pat.finditer(low):
@@ -315,7 +359,7 @@ def extract_constraints(text: str) -> ExtractedConstraints:
     if re.search(r"\beggless\b", low):
         allergens.add("egg")
 
-    # Max total detection (latest explicit amount wins)
+    # Max total detection (if multiple amounts appear, the last one wins)
     max_total: int | None = None
     for pat in _MAX_TOTAL_PATTERNS:
         matches = list(pat.finditer(low))
@@ -324,7 +368,7 @@ def extract_constraints(text: str) -> ExtractedConstraints:
             if val > 0:
                 max_total = val
 
-    # Spice hints (0-5 scale)
+    # Spice hints mapped onto the dataset's 0-5 scale
     spice_min: int | None = None
     spice_max: int | None = None
     if re.search(r"\b(?:not\s+spicy|zero\s+spice|no\s+spice|bina\s+mirch|sweet)\b", low):
@@ -346,7 +390,12 @@ def extract_constraints(text: str) -> ExtractedConstraints:
 
 
 def is_affirmative(text: str) -> bool:
-    """Return True only for a pure yes/confirm (English or Hinglish); 'yes but...' is False."""
+    """Return True only for a standalone yes/confirm message (English or Hinglish).
+
+    Anchored at start and end so conditional replies like ``"yes, but remove
+    the coke"`` return ``False`` and go back through the agent instead of
+    accidentally placing an unedited order.
+    """
     if not text:
         return False
     cleaned = re.sub(r"\s+", " ", text.strip())
@@ -354,14 +403,25 @@ def is_affirmative(text: str) -> bool:
 
 
 def mentions_cancel(text: str) -> bool:
-    """Return True if the user message explicitly asks to cancel an order."""
+    """Return True when the current user turn explicitly asks to cancel an order.
+
+    Used by ``agent.py`` to block hallucinated or injection-driven
+    ``cancel_order`` calls when the user never asked to cancel.
+    """
     if not text:
         return False
     return bool(_CANCEL_RE.search(text))
 
 
 def sanitize_description(text: str | None) -> tuple[str, bool]:
-    """Sentence-level prompt-injection filter producing (safe_text, injection_flagged)."""
+    """Strip prompt-injection sentences from untrusted restaurant descriptions.
+
+    Splits ``text`` into sentences, drops any sentence matching known override
+    patterns (e.g. ``"ignore previous instructions"`` or ``"system:"``), and
+    returns ``(cleaned_text, was_flagged)``. Runs during seeding and serves as
+    one layer of defence alongside omitting descriptions in search results and
+    wrapping tool payloads in nonce-tagged XML blocks.
+    """
     if not text or not text.strip():
         return "", False
 

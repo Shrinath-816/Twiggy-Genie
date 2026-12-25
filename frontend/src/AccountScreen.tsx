@@ -38,6 +38,7 @@ const DIETS: { value: DietType; label: string }[] = [
   { value: "nonveg", label: "Non-veg" },
 ];
 
+/** Format an ISO UTC timestamp using Indian locale conventions (`en-IN`). */
 function formatDate(iso: string | null | undefined): string {
   if (!iso) return "—";
   try {
@@ -81,6 +82,12 @@ function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) 
   );
 }
 
+/**
+ * Account management screen with three lazy-loaded tabs:
+ * 1. Profile & Diet — edits server-enforced guardrails via `PUT /api/me`.
+ * 2. MCP Tokens — creates (shown once), lists status, and soft-revokes Bearer tokens.
+ * 3. Order History — shows user-scoped past/active orders with cancel confirmation.
+ */
 export function AccountScreen({
   user,
   meta,
@@ -135,6 +142,7 @@ export function AccountScreen({
     window.setTimeout(() => setToast(null), 3500);
   };
 
+  // Re-sync local form fields whenever parent `user` state updates after a save.
   useEffect(() => {
     setName(user.name);
     setAddress(user.address);
@@ -168,6 +176,7 @@ export function AccountScreen({
     }
   };
 
+  // Re-sync local form fields whenever parent `user` state updates after a save.
   useEffect(() => {
     if (tab === "tokens") loadTokens();
     if (tab === "orders") loadOrders();
@@ -179,6 +188,7 @@ export function AccountScreen({
     );
   };
 
+  // Validate inputs client-side before sending; backend still enforces all rules authoritatively.
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setProfileError(null);
@@ -211,6 +221,7 @@ export function AccountScreen({
     }
   };
 
+  // Backend returns the plaintext token ONLY in this creation response; store it only in memory.
   const handleCreateToken = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTokenName.trim()) return;
@@ -229,6 +240,7 @@ export function AccountScreen({
     }
   };
 
+  // Soft-revoke via DELETE /api/me/tokens/{id} so the row remains visible with status="revoked".
   const handleRevoke = async () => {
     if (!revokeTarget) return;
     try {
@@ -245,6 +257,7 @@ export function AccountScreen({
     }
   };
 
+  // Cancel only succeeds server-side while order status is PLACED or ACCEPTED.
   const handleCancelOrder = async () => {
     if (!cancelTarget) return;
     try {

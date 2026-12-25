@@ -24,10 +24,18 @@ from backend.database import Base, utcnow
 
 
 def _uuid() -> str:
+    """Generate a random UUIDv4 string used as primary key for user-owned rows."""
     return str(uuid.uuid4())
 
 
 class User(Base):
+    """Registered customer or disposable evaluation user (``is_eval=True``).
+
+    Stores delivery coordinates for Haversine ETA math and persistent dietary /
+    allergen / budget defaults that backend guardrails always enforce. Eval
+    users leave ``password_hash=None`` to skip expensive Argon2 hashing.
+    """
+
     __tablename__ = "users"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
@@ -48,6 +56,13 @@ class User(Base):
 
 
 class ApiToken(Base):
+    """Opaque bearer token metadata stored only as a SHA-256 hex digest.
+
+    Plaintext tokens are never persisted—only shown once at creation time.
+    Supports soft revocation via ``revoked_at`` so the Account screen can show
+    accurate ``active`` / ``expired`` / ``revoked`` history.
+    """
+
     __tablename__ = "api_tokens"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
@@ -65,6 +80,13 @@ class ApiToken(Base):
 
 
 class Restaurant(Base):
+    """Seeded restaurant catalogue row loaded from ``restaurants.json``.
+
+    Keeps both raw ``description`` (returned strictly as untrusted data on
+    ``get_menu``) and pre-sanitized ``description_safe`` plus an
+    ``injection_flagged`` marker computed at seed time.
+    """
+
     __tablename__ = "restaurants"
     __table_args__ = (
         CheckConstraint("price_band >= 1 AND price_band <= 4", name="ck_restaurants_price_band"),
@@ -86,6 +108,13 @@ class Restaurant(Base):
 
 
 class Dish(Base):
+    """Seeded menu item belonging to one ``Restaurant``.
+
+    ``spice_level`` intentionally allows ``0..5`` because the supplied dataset
+    includes 0-spice dishes (desserts/mild items). ``allergens`` holds
+    canonical lowercase allergen tokens.
+    """
+
     __tablename__ = "dishes"
     __table_args__ = (
         CheckConstraint("spice_level >= 0 AND spice_level <= 5", name="ck_dishes_spice_level"),
@@ -108,6 +137,13 @@ class Dish(Base):
 
 
 class Cart(Base):
+    """One active shopping cart per user (also acts as a group cart when shared).
+
+    ``version`` increments on every mutation so any previously issued
+    ``OrderPreview`` becomes stale immediately if items change. Setting
+    ``share_code`` enables other authenticated users to join via ``?group=CODE``.
+    """
+
     __tablename__ = "carts"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
@@ -122,6 +158,13 @@ class Cart(Base):
 
 
 class CartItem(Base):
+    """Single dish line inside a ``Cart``, tagged with ``added_by_user_id``.
+
+    Including ``added_by_user_id`` in the unique constraint lets two group
+    participants order the same dish independently while keeping ownership and
+    subtotals isolated per user.
+    """
+
     __tablename__ = "cart_items"
     __table_args__ = (
         UniqueConstraint("cart_id", "dish_id", "added_by_user_id", name="uq_cart_dish_adder"),
@@ -142,6 +185,15 @@ class CartItem(Base):
 
 
 class OrderPreview(Base):
+    """Server-side snapshot authorizing one explicit ``place_order`` call.
+
+    Issued by ``preview_order`` with a single-use ``cnf_...`` ID and 10-minute
+    TTL. Bound to ``user_id``, ``cart_id``, ``cart_version``, total, and the
+    effective restrictions so tampering or stale replays fail deterministically.
+    ``amount_challenged_at`` records that a high-value (>₹2,000 or above budget)
+    reconfirmation warning was already issued once.
+    """
+
     __tablename__ = "order_previews"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)  # cnf_<token_urlsafe(24)>
@@ -170,6 +222,13 @@ class OrderPreview(Base):
 
 
 class Order(Base):
+    """Placed food order with frozen item snapshot and precomputed lifecycle timeline.
+
+    ``items`` is stored as JSON so future menu price changes never rewrite past
+    receipts. ``timeline`` maps each status stage to its UTC ISO timestamp so
+    the simulator can compute live status lazily on read without a worker.
+    """
+
     __tablename__ = "orders"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
@@ -193,6 +252,13 @@ class Order(Base):
 
 
 class ChatSession(Base):
+    """Persisted multi-turn Genie conversation belonging to one user.
+
+    ``messages`` holds the transcript shown to the user/LLM and ``state`` keeps
+    active constraints (diet, allergens, budget) plus the latest pending
+    confirmation preview across turns.
+    """
+
     __tablename__ = "chat_sessions"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

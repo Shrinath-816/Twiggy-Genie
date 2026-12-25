@@ -6,6 +6,7 @@ export const API_URL = (import.meta.env.VITE_API_URL || "http://localhost:8000")
 
 const TOKEN_KEY = "twiggy_session_token";
 
+/** Read the persisted session bearer token from localStorage (returns null if unavailable). */
 export function getToken(): string | null {
   try {
     return localStorage.getItem(TOKEN_KEY);
@@ -14,6 +15,7 @@ export function getToken(): string | null {
   }
 }
 
+/** Persist or clear the session bearer token used on Authorization headers. */
 export function setToken(token: string | null): void {
   try {
     if (token) localStorage.setItem(TOKEN_KEY, token);
@@ -276,6 +278,7 @@ export interface OrderOut {
   can_cancel: boolean;
 }
 
+/** Typed error carrying the backend's domain error `code` and HTTP `status`. */
 export class ApiError extends Error {
   code: string;
   status: number;
@@ -287,6 +290,7 @@ export class ApiError extends Error {
   }
 }
 
+/** Wrap `fetch` with an AbortController timeout so requests never hang indefinitely. */
 async function fetchWithTimeout(
   url: string,
   options: RequestInit,
@@ -301,6 +305,13 @@ async function fetchWithTimeout(
   }
 }
 
+/**
+ * Send a JSON REST request with automatic Bearer auth, timeout, and one retry
+ * on transient network or 502/503 cold-start errors.
+ *
+ * Parses both `{code, message}` (CommerceError) and FastAPI `{detail}` shapes
+ * into a uniform `ApiError`. Does NOT retry 4xx domain or auth failures.
+ */
 export async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
@@ -360,6 +371,10 @@ export async function apiRequest<T>(
   );
 }
 
+/**
+ * Poll `/api/health` for up to 90s while a free-tier Render instance wakes from idle.
+ * Calls `onAttempt` after each try so the UI can switch to a "waking server" message.
+ */
 export async function waitForHealth(onAttempt?: (attempt: number) => void): Promise<boolean> {
   const deadline = Date.now() + 90_000;
   let attempt = 0;
@@ -382,6 +397,13 @@ export interface SSEEvent {
   data: any;
 }
 
+/**
+ * Stream Server-Sent Events using `fetch` (instead of `EventSource`) so we can
+ * send the `Authorization: Bearer <token>` header without exposing tokens in URLs.
+ *
+ * Splits buffered chunks on blank-line SSE boundaries, parses JSON payloads
+ * when possible, and delivers each event to `onEvent` until EOF or abort.
+ */
 export async function readSSE(
   path: string,
   options: RequestInit,
@@ -433,6 +455,7 @@ export async function readSSE(
   }
 }
 
+/** Central typed client mapping every backend REST endpoint to a single helper. */
 export const api = {
   meta: () => apiRequest<MetaResponse>("/api/meta"),
   me: () => apiRequest<UserProfile>("/api/me"),

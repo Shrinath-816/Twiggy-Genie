@@ -12,6 +12,7 @@ import { GenieScreen } from "./GenieScreen";
 import { useTheme } from "./theme";
 import "./index.css";
 
+/** Capture `?group=CODE` from the initial URL so group links survive signup/login redirects. */
 function getInitialGroupCode(): string | null {
   try {
     const code = new URLSearchParams(window.location.search).get("group");
@@ -21,6 +22,13 @@ function getInitialGroupCode(): string | null {
   }
 }
 
+/**
+ * Top-level app shell coordinating startup health polling, session restoration,
+ * URL-synced group codes, and screen switching (Auth / Genie / Account).
+ *
+ * Startup flow: waitForHealth -> fetch public /api/meta -> restore /api/me if a
+ * stored Bearer token exists (clearing stale tokens on failure).
+ */
 function App() {
   const { theme, toggleTheme } = useTheme();
   const [waking, setWaking] = useState(true);
@@ -114,6 +122,7 @@ function App() {
     );
   }
 
+  // Best-effort server logout deletes the current token row; always clear local state afterward.
   const handleLogout = async () => {
     try {
       await api.logout();

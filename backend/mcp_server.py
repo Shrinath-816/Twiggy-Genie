@@ -74,10 +74,18 @@ _NEXT_STEPS: dict[str, str] = {
 
 
 def _get_base_url() -> str:
+    """Return the normalized public backend origin from ``BASE_URL`` (no trailing slash)."""
     return os.environ.get("BASE_URL", "http://localhost:8000").strip().rstrip("/")
 
 
 def _build_allowed_hosts(base_url: str) -> list[str]:
+    """Build the ``Host`` header allowlist for MCP DNS-rebinding protection.
+
+    Why this exists:
+        The MCP SDK rejects unknown ``Host`` headers with HTTP 421. Including
+        both local loopback patterns and the configured Render hostname lets
+        local tools and deployed clients connect safely while blocking spoofing.
+    """
     hosts: list[str] = ["localhost:*", "127.0.0.1:*", "localhost", "127.0.0.1"]
     parsed = urlparse(base_url)
     if parsed.netloc and parsed.netloc not in hosts:
@@ -88,6 +96,7 @@ def _build_allowed_hosts(base_url: str) -> list[str]:
 
 
 def _build_allowed_origins() -> list[str]:
+    """Build allowed browser ``Origin`` values for MCP Inspector and the web app."""
     origins: list[str] = [
         "http://localhost:*",
         "http://127.0.0.1:*",
@@ -100,11 +109,21 @@ def _build_allowed_origins() -> list[str]:
 
 
 def _format_tool_error(exc: CommerceError) -> ToolError:
+    """Translate a domain ``CommerceError`` into an actionable MCP ``ToolError``.
+
+    Appends a short recovery hint from ``_NEXT_STEPS`` so external MCP clients
+    and Genie know how to recover cleanly (e.g. re-previewing a stale cart).
+    """
     hint = _NEXT_STEPS.get(exc.code, "Check the parameters and try again.")
     return ToolError(f"{exc.code}: {exc.message} Next step: {hint}")
 
 
 def _current_user_id() -> str:
+    """Read the verified acting ``user_id`` populated by ``TwiggyTokenVerifier``.
+
+    Authentication always happens before a tool handler runs. Pulling identity
+    from ``AccessToken.subject`` prevents clients/LLMs from spoofing another user.
+    """
     token = get_access_token()
     if token is None or not token.subject:
         raise ToolError("UNAUTHORIZED: Missing authenticated user context. Next step: Reconnect with a valid Bearer token.")
@@ -112,6 +131,12 @@ def _current_user_id() -> str:
 
 
 def _run_with_user(user_id: str, fn: Callable[[Session, User], T]) -> T:
+    """Execute a synchronous ``commerce`` function inside a scoped DB session.
+
+    Opens a fresh SQLAlchemy session for the worker thread, loads the verified
+    ``User``, rolls back on ``CommerceError`` so failed transactions stay clean,
+    and converts domain errors into MCP ``ToolError`` responses.
+    """
     with SessionLocal() as db:
         user = db.get(User, user_id)
         if user is None:
@@ -124,11 +149,27 @@ def _run_with_user(user_id: str, fn: Callable[[Session, User], T]) -> T:
 
 
 async def _call_commerce(fn: Callable[[Session, User], T]) -> T:
+    """Offload a blocking SQLAlchemy/commerce call from the async MCP event loop.
+
+    Reads ``user_id`` on the event-loop thread (where the MCP auth contextvar
+    lives) before dispatching ``_run_with_user`` to a worker thread.
+    """
     user_id = _current_user_id()
     return await anyio.to_thread.run_sync(_run_with_user, user_id, fn)
 
 
 def create_mcp_server() -> tuple[MCPServer, Any]:
+    """Construct the ``MCPServer`` instance, register all 10 tools, and build its ASGI app.
+
+    Execution path for every external MCP request:
+        Streamable HTTP -> DNS-rebinding host check -> ``TwiggyTokenVerifier``
+        -> typed Pydantic input validation -> ``_call_commerce`` -> ``commerce.py``
+        -> SQLite/Postgres -> typed Pydantic JSON response.
+
+    Returns:
+        ``(server, mcp_http_app)`` where ``mcp_http_app`` is mounted into FastAPI
+        at ``/mcp``.
+    """
     base_url = _get_base_url()
     resource_url = f"{base_url}/mcp"
 
@@ -335,6 +376,7 @@ def create_mcp_server() -> tuple[MCPServer, Any]:
 
         return await _call_commerce(_load)
 
+    # Stateless Streamable HTTP avoids sticky-session requirements on Render Free.
     mcp_http_app = server.streamable_http_app(
         stateless_http=True,
         json_response=True,

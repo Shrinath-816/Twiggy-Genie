@@ -15,6 +15,7 @@ interface SpeechRecognitionInstance {
   abort: () => void;
 }
 
+/** Return the browser's `SpeechRecognition` constructor (standard or WebKit-prefixed). */
 function getSpeechRecognitionCtor(): (new () => SpeechRecognitionInstance) | null {
   if (typeof window === "undefined") return null;
   const w = window as any;
@@ -29,6 +30,7 @@ export function isSpeechSynthesisSupported(): boolean {
   return typeof window !== "undefined" && "speechSynthesis" in window;
 }
 
+/** Create a configured single-utterance recognizer with live interim transcripts. */
 export function createRecognition(lang: SpeechLang): SpeechRecognitionInstance | null {
   const Ctor = getSpeechRecognitionCtor();
   if (!Ctor) return null;
@@ -40,6 +42,7 @@ export function createRecognition(lang: SpeechLang): SpeechRecognitionInstance |
   return rec;
 }
 
+/** Strip basic Markdown formatting and expand `₹` so speech synthesis sounds natural. */
 export function stripMarkdownForSpeech(markdown: string): string {
   return markdown
     .replace(/`([^`]+)`/g, "$1")
@@ -52,6 +55,7 @@ export function stripMarkdownForSpeech(markdown: string): string {
     .trim();
 }
 
+/** Cancel any queued or active utterance so overlapping assistant replies never talk over each other. */
 export function stopSpeaking(): void {
   if (!isSpeechSynthesisSupported()) return;
   try {
@@ -61,6 +65,7 @@ export function stopSpeaking(): void {
   }
 }
 
+/** Read cleaned text aloud via native `speechSynthesis`; returns false if unsupported or empty. */
 export function speakText(
   text: string,
   lang: SpeechLang,
